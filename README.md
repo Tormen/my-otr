@@ -96,7 +96,12 @@ must be able to write them.
   Disk Access and drops to its own user. Its stdout and stderr go to
   `LAUNCHD_LOG`; it gets `LAUNCHD_PATH` (launchd's own PATH would find neither
   Homebrew's Python nor aria2c). A `RUN_AT` between 02:00 and 02:59 is refused:
-  launchd fires those twice on the night the clocks go back.
+  launchd fires those twice on the night the clocks go back. The job is
+  `my-otr -Q refresh --cpu-budget`: it first becomes `MY_LOAD run --cores 0
+  --priority 9 "my-otr refresh" -- my-otr ...` (the same process, so the
+  launcher keeps it), waiting only while my-load's CPU budget is overrun or a
+  run of priority 9+ is ahead; when `MY_LOAD budget` does not answer, it
+  starts at once with a WARNING. `MY_LOAD=""` writes the job without it.
 - Little Snitch (macOS) holds a new program's connection until someone at the
   screen answers it -- and nobody is there for the job. So `--install` first
   shows the rules the job needs and writes the missing ones with
@@ -150,7 +155,7 @@ Usage
                                       the search finds now, then adds the line
       list                            the recordings programmed (not OTR's: search
                                       finds those); an outdated one is marked
-      refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background]
+      refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background] [--cpu-budget]
                                       each recording: search, then get the new ones
                                       into its folder -- new: no file anywhere below
                                       LIBRARY_DIR carries OTR's slot (date, time,
@@ -165,7 +170,11 @@ Usage
                                       outdated: not searched, named. --background:
                                       start it detached and return -- its output
                                       goes to my-otr.background.log beside the
-                                      LOGFILE; `status` follows it
+                                      LOGFILE; `status` follows it. --cpu-budget:
+                                      wait in MY_LOAD's CPU budget first (`my-load
+                                      run --cores 0 --priority 9`), as the nightly
+                                      job does; when its `budget` does not answer,
+                                      start at once with a WARNING
       status                          the last refresh (the nightly one too):
                                       running -- at which recording, doing what,
                                       what failed so far -- done with its rc and

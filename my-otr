@@ -300,6 +300,11 @@ LAUNCHD_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ## a launcher that runs my-otr (with Full Disk Access, e.g. built by my-fda);
 ## "": launchd runs my-otr itself, as RUN_AS
 FDA_LAUNCHER=""
+## my-load, whose CPU budget the job waits in: --install writes the job as
+## `refresh --cpu-budget`, which starts as `MY_LOAD run --cores 0 --priority 9
+## "my-otr refresh" -- my-otr ...`: it waits only while the budget is overrun
+## or a run of priority 9+ is ahead. "": no budget, the job starts at once
+MY_LOAD="/LINKS/bin/my-load"
 ## the program that writes Little Snitch rules (macOS): nobody is at the
 ## screen to answer an alert for the job, so --install allows, owned by
 ## RUN_AS, any program via the Python that runs my-otr to OTR's domains
@@ -344,6 +349,7 @@ class Settings:
     launchd_log: str
     launchd_path: str
     fda_launcher: str
+    my_load: str
     little_snitch: str
 
     def secret(self, key: str) -> str:
@@ -622,7 +628,7 @@ def load_settings(override: Optional[str]) -> Settings:
         run_after_refresh=_commands(names["RUN_AFTER_REFRESH"], "RUN_AFTER_REFRESH", where),
         run_as=names["RUN_AS"], run_at=names["RUN_AT"], launchd_label=names["LAUNCHD_LABEL"],
         launchd_log=names["LAUNCHD_LOG"], launchd_path=names["LAUNCHD_PATH"], fda_launcher=names["FDA_LAUNCHER"],
-        little_snitch=names["LITTLE_SNITCH"])
+        my_load=names["MY_LOAD"], little_snitch=names["LITTLE_SNITCH"])
 
 
 # --- 3. recordings: names, qualities, the search filter --------------------
@@ -1902,7 +1908,7 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
     dry = "--dry-run" in args
     since: Optional[datetime.date] = None
     texts: List[str] = []
-    it = iter(a for a in args if a not in ("--dry-run", "--background"))
+    it = iter(a for a in args if a not in ("--dry-run", "--background", "--cpu-budget"))
     for a in it:
         key, eq, val = a.partition("=")
         if key != "--since":
@@ -1923,6 +1929,8 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
     chosen = [r for r in recs if not texts or any(x in r.line() for x in texts)]
     if "--background" in args:
         return launch_refresh(s, [a for a in args if a != "--background"])
+    if "--cpu-budget" in args:
+        enter_cpu_budget(s, [a for a in args if a != "--cpu-budget"])
     with recordings_lock(s), refresh_status(s, args) as st:
         today = datetime.date.today()
         failures = st.failures
@@ -2021,7 +2029,7 @@ def launch_refresh(s: Settings, args: Sequence[str]) -> int:
         if held:
             err("00084", f"a refresh is running already ({owner}) -- `{SCRIPT_NAME} status` shows how far it got")
     out = background_output(s)
-    argv = [*_child, *child_options(s), *(["-V"] if OUT.vrb and not OUT.dbg_on else []), "refresh", *args]
+    argv = refresh_argv(s, args)
     OUT.dbg(f"background: {shlex.join(argv)}  > {out}")
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -2041,6 +2049,43 @@ def launch_refresh(s: Settings, args: Sequence[str]) -> int:
         err("00086", f"the background refresh ended at once [rc {rc}]: {last}")
     OUT.msg(f" >>> the background refresh is done already [rc 0] -- its output: {out}")
     return 0
+
+
+def refresh_argv(s: Settings, args: Sequence[str]) -> List[str]:
+    """The same refresh as another process: this run's config, log and verbosity."""
+    return [*_child, *child_options(s), *(["-V"] if OUT.vrb and not OUT.dbg_on else []), "refresh", *args]
+
+
+_execv: Callable[[str, List[str]], NoReturn] = os.execv    # the test replaces it
+
+
+def enter_cpu_budget(s: Settings, args: Sequence[str]) -> None:
+    """--cpu-budget: become `MY_LOAD run --cores 0 --priority 9 ... -- <this
+    refresh>`, the same pid, so the job waits only while my-load's CPU budget
+    is overrun or a run of priority 9+ is ahead -- and a launcher that started
+    it (Full Disk Access) still holds it. Returns, with a WARNING, when MY_LOAD
+    is "" or its `budget` does not answer: the refresh then runs at once."""
+    if not s.my_load:
+        OUT.det("    > MY_LOAD is \"\" -- --cpu-budget: started at once")
+        return
+    try:
+        p = subprocess.run([s.my_load, "budget"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        why = "" if p.returncode == 0 else f"`{s.my_load} budget` rc {p.returncode}: " + \
+            ((p.stderr + p.stdout).strip().splitlines() or ["no output"])[-1]
+    except subprocess.TimeoutExpired:
+        why = f"`{s.my_load} budget` gave no answer within 30s"
+    except OSError as e:
+        why = f"cannot run {s.my_load}: {e.strerror or e}"
+    if why:
+        OUT.warn(f"refresh --cpu-budget: started at once, outside my-load's CPU budget -- {why}")
+        return
+    argv = [s.my_load, "run", "--cores", "0", "--priority", "9", f"{SCRIPT_NAME} refresh", "--", *refresh_argv(s, args)]
+    phase("starting my-load run")
+    OUT.det(f"    > waiting in my-load's CPU budget: {shlex.join(argv)}")
+    for f in (OUT.log, sys.stdout, sys.stderr):
+        if f is not None:
+            f.flush()
+    _execv(s.my_load, argv)
 
 
 def cmd_status(s: Settings) -> int:
@@ -2189,6 +2234,12 @@ def installer_comment() -> str:
             f"{time.strftime('%Y-%m-%d %H:%M %z')}: generated, build {build_id()} -->")
 
 
+def job_args(s: Settings) -> List[str]:
+    """The nightly job's arguments after the program: in my-load's CPU budget
+    unless MY_LOAD is \"\"."""
+    return ["-Q", "refresh", *(["--cpu-budget"] if s.my_load else [])]
+
+
 def plist_content(s: Settings, program: str) -> str:
     """The LaunchDaemon. With a launcher it runs as root and drops to its own
     user; without one, launchd runs my-otr as RUN_AS. Both outputs go into
@@ -2198,6 +2249,7 @@ def plist_content(s: Settings, program: str) -> str:
     h, m = (int(x) for x in s.run_at.split(":"))
     user = f"\n\t<key>UserName</key>          <string>{s.run_as}</string>" if not s.fda_launcher else ""
     env = f"\n\t\t<key>HOME</key> <string>{home}</string>" if home else ""
+    words = "".join(f"\n\t\t<string>{w}</string>" for w in job_args(s))
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 {installer_comment()}
@@ -2206,9 +2258,7 @@ def plist_content(s: Settings, program: str) -> str:
 \t<key>Label</key>             <string>{s.launchd_label}</string>
 \t<key>ProgramArguments</key>
 \t<array>
-\t\t<string>{first}</string>
-\t\t<string>-Q</string>
-\t\t<string>refresh</string>
+\t\t<string>{first}</string>{words}
 \t</array>{user}
 \t<key>EnvironmentVariables</key>
 \t<dict>
@@ -2279,7 +2329,7 @@ def cmd_install(s: Settings, remove: bool) -> int:
     if subprocess.run(["launchctl", "bootstrap", "system", str(p)]).returncode != 0:
         err("00098", f"--install: launchctl bootstrap failed for {p}")
     how = f"through {s.fda_launcher} (it drops to its own user)" if s.fda_launcher else f"as {s.run_as}"
-    OUT.msg(f" >>> installed {p}: `{SCRIPT_NAME} -Q refresh` daily at {s.run_at}, {how}; its output: {s.launchd_log}")
+    OUT.msg(f" >>> installed {p}: `{shlex.join([SCRIPT_NAME, *job_args(s)])}` daily at {s.run_at}, {how}; its output: {s.launchd_log}")
     return 0
 
 
@@ -2450,7 +2500,7 @@ PROGRAMMED RECORDINGS -- RECORDINGS_FILE, one `record` line each
                                   the search finds now, then adds the line
   list                            the recordings programmed (not OTR's: search
                                   finds those); an outdated one is marked
-  refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background]
+  refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background] [--cpu-budget]
                                   each recording: search, then get the new ones
                                   into its folder -- new: no file anywhere below
                                   LIBRARY_DIR carries OTR's slot (date, time,
@@ -2465,7 +2515,11 @@ PROGRAMMED RECORDINGS -- RECORDINGS_FILE, one `record` line each
                                   outdated: not searched, named. --background:
                                   start it detached and return -- its output
                                   goes to my-otr.background.log beside the
-                                  LOGFILE; `status` follows it
+                                  LOGFILE; `status` follows it. --cpu-budget:
+                                  wait in MY_LOAD's CPU budget first (`my-load
+                                  run --cores 0 --priority 9`), as the nightly
+                                  job does; when its `budget` does not answer,
+                                  start at once with a WARNING
   status                          the last refresh (the nightly one too):
                                   running -- at which recording, doing what,
                                   what failed so far -- done with its rc and
@@ -2574,8 +2628,8 @@ def parse_cli(argv: Sequence[str]) -> Cli:
                 c.config = v
             else:
                 c.log_file, c.log = v, True
-        elif a in ("--dry-run", "--background") or key in ("--max", "--since"):
-            if c.command not in ("refresh", "record") or (key == "--since" and c.command != "refresh"):
+        elif a in ("--dry-run", "--background", "--cpu-budget") or key in ("--max", "--since"):
+            if c.command not in ("refresh", "record") or (key in ("--since", "--cpu-budget") and c.command != "refresh"):
                 err("00105", f"{key} goes with {'record' if key == '--max' else 'refresh'}")
             c.args.append(a)
             if key in ("--max", "--since") and not eq:
@@ -2738,7 +2792,7 @@ class T:
         p.write_text(f'DATENKELLER_LOGIN="tester"\nDATENKELLER_PASSW="{T_PASSW}"\nDATENKELLER_APIKEY="{T_KEY}"\n'
                      f'OTR_LOGIN="tester@x"\nOTR_PASSW="{T_OTR_PASSW}"\nLOG=""\n'
                      f'COOKIE_FILE="{self.dir}/cookies"\nOTR_DL_CMD="{self.dir}/aria2c"\nOTR_DL_CMD_PARAMS="-c"\n'
-                     'LITTLE_SNITCH=""\n'
+                     'LITTLE_SNITCH=""\nMY_LOAD=""\n'
                      + extra, encoding="utf-8")
         return p
 
@@ -3519,6 +3573,68 @@ def t_refresh(t: T) -> None:
     t.check(rc == 1 and "no recording holds 'nope'" in errs, f"a TEXT no line holds is refused, not skipped: {errs}")
 
 
+def t_refresh_cpu_budget(t: T) -> None:
+    """--cpu-budget: my-otr becomes `my-load run --cores 0 --priority 9` around
+    the same refresh, before it searches; a budget that does not answer (ada,
+    2026-12-17 09:10: the tickets' folder 1770, ERROR 048) starts it at once."""
+    global _execv
+    calls = _t_child(t)
+    fake = t.dir / "my-load"
+
+    def fake_load(body: str) -> None:
+        fake.write_text(f"#!/bin/sh\necho \"$@\" >> '{t.dir}/load.calls'\n{body}\n", encoding="utf-8")
+        fake.chmod(0o755)
+
+    execd: List[List[str]] = []
+
+    def fake_execv(path: str, argv: List[str]) -> NoReturn:
+        execd.append([path, *argv])
+        raise SystemExit(0)
+
+    def run_(argv: List[str]) -> Tuple[int, str]:
+        """t.run; an exec ends it as rc -1 -- never the test run itself."""
+        try:
+            rc, _, errs = t.run(argv)
+            return rc, errs
+        except SystemExit:
+            return -1, "(became my-load run)"
+
+    conf = _t_rec_config(t, "record d/ 'delta one'\n", f'MY_LOAD="{fake}"\n')
+    fake_load("echo '{\"budget\": 1}'")
+    _execv = fake_execv
+    try:
+        rc, errs = run_(["--config", str(conf), "refresh", "delta", "--cpu-budget"])
+        t.check(rc == -1, f"budget rc 0: my-otr becomes my-load run: {errs}")
+        want = [str(fake), str(fake), "run", "--cores", "0", "--priority", "9", f"{SCRIPT_NAME} refresh", "--", *_child]
+        got = execd[0] if execd else []
+        t.check(got[:len(want)] == want and got[-2:] == ["refresh", "delta"] and "--cpu-budget" not in got,
+                f"the same refresh in my-load run, without --cpu-budget: {got}")
+        t.check(not calls.exists() and _t_lines(t.dir / "load.calls") == ["budget"], "nothing searched before the budget")
+        fake_load("echo \"ERROR 048: run: /var/lib/mine/my-load/run is not the tickets' folder --install makes "
+                  "(a folder, mode 1777, its lock in it)\" >&2\nexit 1")
+        execd.clear()
+        rc, errs = run_(["--config", str(conf), "refresh", "delta", "--cpu-budget"])
+        t.check(rc == 0 and not execd and any(c.startswith("search delta one") for c in _t_lines(calls)),
+                f"budget rc 1: the refresh runs at once: {execd} {errs}")
+        t.check(f"WARNING: refresh --cpu-budget: started at once, outside my-load's CPU budget -- `{fake} budget` rc 1: "
+                "ERROR 048: run:" in errs, f"warned, naming rc and the line: {errs}")
+        calls.unlink(missing_ok=True)
+        conf = _t_rec_config(t, "record d/ 'delta one'\n", f'MY_LOAD="{t.dir}/none"\n')
+        rc, errs = run_(["--config", str(conf), "refresh", "delta", "--cpu-budget"])
+        t.check(rc == 0 and not execd and f"cannot run {t.dir}/none" in errs
+                and any(c.startswith("search delta one") for c in _t_lines(calls)), f"MY_LOAD not there: at once, warned: {errs}")
+        calls.unlink(missing_ok=True)
+        conf = _t_rec_config(t, "record d/ 'delta one'\n")
+        rc, errs = run_(["--config", str(conf), "refresh", "delta", "--cpu-budget"])
+        t.check(rc == 0 and not execd and "WARNING" not in errs
+                and any(c.startswith("search delta one") for c in _t_lines(calls)), f'MY_LOAD="": at once, no warning: {errs}')
+        for cmd in (["list"], ["record", "d/", "x"]):
+            rc, _, errs = t.run(["--config", str(conf), *cmd, "--cpu-budget"])
+            t.check(rc == 1 and "ERROR 00105" in errs and "--cpu-budget goes with refresh" in errs, f"{cmd}: {errs}")
+    finally:
+        _execv = os.execv
+
+
 def t_run_after_refresh(t: T) -> None:
     """RUN_AFTER_REFRESH: skipped when 0 fetched or only undecoded .otr2 left,
     runs on partial failure when a decoded file arrived, and chains && without a shell."""
@@ -3790,6 +3906,11 @@ def t_install(t: T) -> None:
     via = plist_content(s2, "/usr/local/bin/my-otr")
     t.check("<string>/bin/echo</string>" in via and "UserName" not in via and "/usr/local/bin/my-otr" not in via,
             f"with a launcher: it runs first, as root, no UserName: {via}")
+    t.check("<string>refresh</string>\n\t</array>" in via and "--cpu-budget" not in via,
+            f'MY_LOAD="": the job is `-Q refresh`, started at once: {via}')
+    s3 = load_settings(str(_t_rec_config(t, "", f'RUN_AS="{me}"\nRUN_AT="03:31"\nMY_LOAD="/x/my-load"\n')))
+    t.check("<string>refresh</string>\n\t\t<string>--cpu-budget</string>\n\t</array>" in plist_content(s3, "/usr/local/bin/my-otr"),
+            f"MY_LOAD set: the job is `-Q refresh --cpu-budget`: {plist_content(s3, '/usr/local/bin/my-otr')}")
     for extra, want in (('RUN_AT="02:31"\n', "twice on the night"), ('RUN_AS=""\n', "RUN_AS is not set"),
                         ('RUN_AT="3:31"\n', "HH:MM")):
         rc, _, errs = t.run(["--config", str(_t_rec_config(t, "", f'RUN_AS="{me}"\n' + extra)), "--install"])
@@ -3888,7 +4009,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
     t_config_offer_names_only_searched_paths,
     t_create_config, t_output_layers, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
-    t_relative_date, t_record_lines, t_record_adds, t_refresh, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed,
+    t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
 ]
 
