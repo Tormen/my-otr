@@ -943,27 +943,42 @@ def _urllib_transport(req: urllib.request.Request, timeout: float) -> Reply:
 
 
 _transport: Transport = _urllib_transport   # --run-tests puts a fake server here
+_FETCH_ATTEMPTS: Final = 3
+_fetch_retry_delay: float = 5.0             # --run-tests sets this to 0
 
 
 def fetch(method: str, url: str, *, json_body: Optional[Dict[str, str]] = None,
           form: Optional[Sequence[Tuple[str, str]]] = None, headers: Optional[Dict[str, str]] = None,
-          via: Optional[Transport] = None, timeout: float = 30) -> Reply:
+          via: Optional[Transport] = None, timeout: float = 30,
+          attempts: int = _FETCH_ATTEMPTS) -> Reply:
     """The one way out to the network: a browser User-Agent (Cloudflare in
-    front of OTR refuses others), and no secret in any message."""
+    front of OTR refuses others), retries transient transport errors, and
+    keeps every secret out of messages."""
     body: Optional[bytes] = None
     head = {"User-Agent": BROWSER_UA, "Accept-Encoding": "identity", **(headers or {})}
     if json_body is not None:
         body, head["Content-Type"] = json.dumps(json_body).encode(), "application/json"
     elif form is not None:
         body, head["Content-Type"] = urllib.parse.urlencode(form).encode(), "application/x-www-form-urlencoded"
+    host = urllib.parse.urlsplit(url).netloc
     OUT.det(f" >>> {method} {shown_url(url)}")
-    try:
-        reply = (via or _transport)(urllib.request.Request(url, data=body, headers=head, method=method), timeout)
-    except (urllib.error.URLError, OSError) as e:
-        err("00034", f"{method} {urllib.parse.urlsplit(url).netloc}: no answer "
-                     f"({getattr(e, 'reason', None) or e}) -- is the network up?")
-    OUT.dbg(f"HTTP {reply.status}, {len(reply.body)} bytes")
-    return reply
+    last_err: Optional[Exception] = None
+    total = max(1, attempts)
+    for attempt in range(1, total + 1):
+        try:
+            reply = (via or _transport)(urllib.request.Request(url, data=body, headers=head, method=method), timeout)
+            OUT.dbg(f"HTTP {reply.status}, {len(reply.body)} bytes")
+            return reply
+        except (urllib.error.URLError, OSError) as e:
+            last_err = e
+            reason = getattr(e, "reason", None) or e
+            if attempt < total:
+                OUT.msg(f"    > {method} {host}: no answer ({reason}) -- "
+                        f"retrying in {_fetch_retry_delay:.0f}s ({attempt}/{total})")
+                if _fetch_retry_delay > 0:
+                    time.sleep(_fetch_retry_delay)
+    reason = getattr(last_err, "reason", None) or last_err
+    err("00034", f"{method} {host}: no answer ({reason}) -- is the network up?")
 
 
 DK_SITE: Final = "https://otr.datenkeller.net"
@@ -2917,6 +2932,33 @@ def t_search_fails_loud(t: T) -> None:
     t.no_secret(out + errs, "a search without network")
 
 
+def t_fetch_retries(t: T) -> None:
+    calls = [0]
+
+    def flaky(req: urllib.request.Request) -> Reply:
+        calls[0] += 1
+        if calls[0] < _FETCH_ATTEMPTS:
+            raise TimeoutError("The read operation timed out")
+        return Reply(200, SEARCH_ANSWER.encode())
+
+    t.routes[DK_SITE] = flaky
+    rc, out, errs = t.run(["--config", str(t.config()), "search", "A"])
+    t.check(rc == 0 and calls[0] == _FETCH_ATTEMPTS and "retrying in" in errs,
+            f"transient timeout retried and succeeded: rc={rc} calls={calls[0]} errs={errs}")
+    t.no_secret(out + errs, "a retried search's output")
+    calls2 = [0]
+
+    def always_down(req: urllib.request.Request) -> Reply:
+        calls2[0] += 1
+        raise TimeoutError("The read operation timed out")
+
+    t.routes[DK_SITE] = always_down
+    rc, out, errs = t.run(["--config", str(t.config()), "search", "A"])
+    t.check(rc == 1 and calls2[0] == _FETCH_ATTEMPTS and "ERROR 00034" in errs,
+            f"persistent timeout fails after {_FETCH_ATTEMPTS} attempts: rc={rc} calls={calls2[0]} errs={errs}")
+    t.no_secret(out + errs, "a persistently timed-out search's output")
+
+
 def t_search_key_off_output(t: T) -> None:
     rc, _, errs = _t_searched(t)
     t.check(rc == 0, errs)
@@ -4003,7 +4045,7 @@ def t_test_mail(t: T) -> None:
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
-    t_search_best_quality, t_search_filters, t_search_fails_loud, t_search_key_off_output,
+    t_search_best_quality, t_search_filters, t_search_fails_loud, t_fetch_retries, t_search_key_off_output,
     t_get_name_forms, t_get_downloads_off_argv, t_get_duplicates, t_decode_otr2, t_decode_otr2_wrong_checksum,
     t_decode_otr2_incomplete, t_decode_otrkey, t_get_decodes_what_is_kept, t_config_read_never_run,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
@@ -4022,8 +4064,8 @@ def run_tests(name_filter: str) -> int:
         return 1
     chosen = [f for f in TESTS if name_filter in f.__name__]
     print(f"1..{len(chosen)}", flush=True)
-    global _transport, _child, _site_conf
-    real_child, real_site = list(_child), _site_conf
+    global _transport, _child, _site_conf, _fetch_retry_delay
+    real_child, real_site, real_delay = list(_child), _site_conf, _fetch_retry_delay
     bad, home = 0, Path.cwd()
     for k, test in enumerate(chosen, 1):
         with tempfile.TemporaryDirectory(prefix="my-otr-tests.") as d:
@@ -4031,6 +4073,7 @@ def run_tests(name_filter: str) -> int:
             os.chdir(t.dir)
             _transport = t.serve
             _site_conf = t.dir / "site.conf"      # the test's own, not the machine's: none until a test writes it
+            _fetch_retry_delay = 0.0
             try:
                 test(t)
             except Exception as e:   # a test that crashes fails, and the next one runs
@@ -4038,7 +4081,7 @@ def run_tests(name_filter: str) -> int:
                 t.bad.extend(traceback.format_exc().splitlines())
             finally:
                 _transport = _urllib_transport
-                _child, _site_conf = list(real_child), real_site
+                _child, _site_conf, _fetch_retry_delay = list(real_child), real_site, real_delay
                 os.chdir(home)
                 OUT.__init__()
         print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
