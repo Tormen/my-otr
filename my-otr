@@ -2660,7 +2660,17 @@ def parse_cli(argv: Sequence[str]) -> Cli:
     return c
 
 
+def _cwd_label() -> str:
+    """The current folder for the log header; never aborts the run if getcwd()
+    fails (e.g. macOS EINTR on an external volume)."""
+    try:
+        return str(Path.cwd())
+    except OSError as e:
+        return f"? ({e.strerror or e})"
+
+
 def setup_output(s: Settings, c: Cli, argv: Sequence[str]) -> None:
+    phase("opening the log")
     OUT.dbg_on = c.dbg if c.dbg is not None else s.dbg
     OUT.vrb = OUT.dbg_on or (c.vrb if c.vrb is not None else s.vrb)
     OUT.quiet = (c.quiet if c.quiet is not None else s.quiet) and not OUT.vrb   # -V beats -Q
@@ -2671,7 +2681,7 @@ def setup_output(s: Settings, c: Cli, argv: Sequence[str]) -> None:
             OUT.log = logfile.open("a", encoding="utf-8")
         except OSError as e:
             err("00107", f"cannot write the LOGFILE {logfile}: {e.strerror} (-L runs without one)")
-        OUT.record(f"==== {SCRIPT_NAME} {shlex.join(argv)}   [in {Path.cwd()}]")
+        OUT.record(f"==== {SCRIPT_NAME} {shlex.join(argv)}   [in {_cwd_label()}]")
 
 
 def create_config(target: Optional[str]) -> int:
@@ -4044,13 +4054,31 @@ def t_test_mail(t: T) -> None:
     t.check(rc == 1 and "FAIL_MAIL_CMD is not set" in errs, f"no mail set up is a failure, not a pass: {errs}")
 
 
+def t_log_header_survives_cwd_error(t: T) -> None:
+    log = t.dir / "otr.log"
+    t.routes[DK_SITE] = lambda req: Reply(200, SEARCH_ANSWER.encode())
+    real_getcwd = os.getcwd
+
+    def eintr_getcwd() -> str:
+        raise InterruptedError(4, "Interrupted system call")
+
+    os.getcwd = eintr_getcwd
+    try:
+        rc, _, errs = t.run(["--config", str(t.config()), "--log-file", str(log), "-l", "search", "A"])
+    finally:
+        os.getcwd = real_getcwd
+    logged = log.read_text(encoding="utf-8") if log.exists() else ""
+    t.check(rc == 0 and "[in ? (Interrupted system call)]" in logged and "ERROR 00111" not in errs,
+            f"search survives getcwd EINTR: rc={rc} errs={errs} log={logged[:200]}")
+
+
 TESTS: Final[List[Callable[[T], None]]] = [
     t_search_best_quality, t_search_filters, t_search_fails_loud, t_fetch_retries, t_search_key_off_output,
     t_get_name_forms, t_get_downloads_off_argv, t_get_duplicates, t_decode_otr2, t_decode_otr2_wrong_checksum,
     t_decode_otr2_incomplete, t_decode_otrkey, t_get_decodes_what_is_kept, t_config_read_never_run,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
     t_config_offer_names_only_searched_paths,
-    t_create_config, t_output_layers, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
+    t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
     t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
 ]
