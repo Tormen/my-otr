@@ -48,8 +48,8 @@ from pathlib import Path
 from typing import IO, Callable, Dict, Final, Generator, List, Literal, NoReturn, Optional, Sequence, Set, Tuple, cast
 
 SCRIPT_NAME: Final = "my-otr"
-SCRIPT_VERSION: Final = "3.2"
-SCRIPT_COMMIT: Final = "73b89cb"
+SCRIPT_VERSION: Final = "3.3"
+SCRIPT_COMMIT: Final = "5f4d7c0"
 REPOSITORY: Final = "Tormen/my-otr"      # whose tags --version may read as releases
 
 
