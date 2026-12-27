@@ -2816,7 +2816,7 @@ def main(argv: Sequence[str]) -> int:
 
 # --- --run-tests -----------------------------------------------------------
 # TAP: the plan first, then "ok K - name" / "not ok K - name" as each ends --
-# K its place in the run list, whichever block ran it. The tests are dealt into
+# K its place among the tests chosen, whichever block ran it. They are dealt into
 # parallel blocks (run_blocks), so a test shares nothing with another: its files
 # are in its own folder, a process it looks for is one it started, by its pid,
 # and a time it checks leaves room for a loaded machine.
