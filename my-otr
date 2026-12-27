@@ -2062,6 +2062,9 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
     return 0
 
 
+_launch_wait: float = 2.0       # seconds a background refresh is watched for a failure at once
+
+
 def launch_refresh(s: Settings, args: Sequence[str]) -> int:
     """The same refresh, detached: a session of its own (an interrupt or the
     end of the caller's terminal does not reach it), its output into
@@ -2081,7 +2084,7 @@ def launch_refresh(s: Settings, args: Sequence[str]) -> int:
     except OSError as e:
         err("00085", f"cannot start the background refresh: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
     try:
-        rc = p.wait(timeout=2)      # a refresh that fails at once (its config, the lock) says so here
+        rc = p.wait(timeout=_launch_wait)    # a refresh that fails at once (its config, the lock) says so here
     except subprocess.TimeoutExpired:
         OUT.msg(f" >>> refresh launched in the background [pid {p.pid}] -- `{SCRIPT_NAME} status` shows how far it got")
         OUT.msg(f"    > its output: {out}")
@@ -2591,6 +2594,7 @@ OPTIONS
                            (LITTLE_SNITCH) -- bare my-otr shows if any is missing
   --test-mail              one mail through FAIL_MAIL_CMD, the failure mail's path
   --run-tests [<FILTER>]   the built-in tests (TAP) -- all, or those whose name holds FILTER
+                           -- in $TESTS_JOBS parallel blocks, else one per core
   --run-tests --list | --titles <FILE>
                            the run list, one `<title> TAB <function>` a line / exactly
                            the tests whose titles FILE lists, one a line
@@ -2811,7 +2815,11 @@ def main(argv: Sequence[str]) -> int:
 
 
 # --- --run-tests -----------------------------------------------------------
-# TAP: the plan first, then "ok K - name" / "not ok K - name" as each ends.
+# TAP: the plan first, then "ok K - name" / "not ok K - name" as each ends --
+# K its place in the run list, whichever block ran it. The tests are dealt into
+# parallel blocks (run_blocks), so a test shares nothing with another: its files
+# are in its own folder, a process it looks for is one it started, by its pid,
+# and a time it checks leaves room for a loaded machine.
 # Nothing leaves the machine: the network is a fake server (_transport), the
 # downloader a stub script, the secrets fake.
 
@@ -3463,7 +3471,7 @@ def t_venv_only_to_decode(t: T) -> None:
     env = {**os.environ, "HOME": str(t.dir), "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": str(t.dir / "none")}
     me = os.path.realpath(__file__)
     for argv in (["--help"], ["--version"]):
-        p = subprocess.run([sys.executable, me, *argv], env=env, capture_output=True, text=True, timeout=20)
+        p = subprocess.run([sys.executable, me, *argv], env=env, capture_output=True, text=True, timeout=120)
         t.check(p.returncode == 0 and p.stdout != "" and "setting up" not in p.stderr, f"{argv} without a venv: {p.stderr}")
     t.check(not (t.dir / ".python.venv").exists(), "no venv set up for --help or --version")
 
@@ -3529,8 +3537,10 @@ if verb == "search":
         with open(st) as a, open(st + ".peek", "w") as b:
             b.write(a.read())
     if "hang" in title:
-        subprocess.Popen(["/bin/sleep", "31.7"])
-        time.sleep(31.7)
+        p = subprocess.Popen(["/bin/sleep", "60"])
+        with open(os.path.join(os.path.dirname(calls), "hang.pid"), "w") as f:
+            f.write(str(p.pid))
+        time.sleep(60)
     n = 3 if "three" in title else 1 if "one" in title else 0
     for k in range(n):
         print(f"{{title.replace(' ', '_')}}_{{k}}_26.10.0{{k + 1}}_20-15_zdf_45_TVOON_DE.HQ.otr2")
@@ -3546,7 +3556,7 @@ elif verb == "refresh":
         print("ERROR 09999 [1]: a refresh that fails at once")
         sys.exit(1)
     if "slow" in words:
-        time.sleep(4)
+        time.sleep(60)
 """
 
 
@@ -3571,6 +3581,16 @@ def _t_rec_config(t: T, recordings: str, extra: str = "") -> Path:
 
 def _t_lines(p: Path) -> List[str]:
     return p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+
+
+def _t_wait(true: Callable[[], bool], seconds: float = 20) -> bool:
+    """TRUE() once it holds, asked again for up to SECONDS: another process does it."""
+    end = time.monotonic() + seconds
+    while not true():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def t_relative_date(t: T) -> None:
@@ -3857,13 +3877,14 @@ def t_refresh_since(t: T) -> None:
 
 def t_refresh_timeout(t: T) -> None:
     _t_child(t)
-    conf = _t_rec_config(t, "record a/ 'alpha hang'\nrecord d/ 'delta one'\n", 'SEARCH_TIMEOUT="2"\n')
+    conf = _t_rec_config(t, "record a/ 'alpha hang'\nrecord d/ 'delta one'\n", 'SEARCH_TIMEOUT="5"\n')
     t0 = time.time()
     rc, _, errs = t.run(["--config", str(conf), "refresh"])
-    t.check(time.time() - t0 < 8, f"a hung search is given up after SEARCH_TIMEOUT: {time.time() - t0:.0f}s")
-    t.check(rc == 1 and "no answer within SEARCH_TIMEOUT=2s -- killed" in errs and "'delta one': fetched 1" in errs, errs)
-    left = subprocess.run(["pgrep", "-f", "sleep 31.7"], capture_output=True, text=True).stdout.split()
-    t.check(not left, f"nothing the hung search started is left running: {left}")
+    t.check(time.time() - t0 < 45, f"a hung search is given up after SEARCH_TIMEOUT: {time.time() - t0:.0f}s")
+    t.check(rc == 1 and "no answer within SEARCH_TIMEOUT=5s -- killed" in errs and "'delta one': fetched 1" in errs, errs)
+    pid = int("".join(_t_lines(t.dir / "hang.pid")) or 0)
+    t.check(pid > 0 and _t_wait(lambda: not _alive(pid)),
+            f"what the hung search started is ended with it: its sleep [pid {pid or 'never started'}]")
 
 
 def t_refresh_all_failed(t: T) -> None:
@@ -3949,6 +3970,7 @@ def t_refresh_status(t: T) -> None:
 
 
 def t_refresh_background(t: T) -> None:
+    global _launch_wait
     calls = _t_child(t)
     conf = _t_rec_config(t, "record a/ 'alpha slow'\nrecord b/ 'beta fails'\n", f'LOGFILE="{t.dir}/log/my.log"\nLOG="1"\n')
     t0 = time.time()
@@ -3957,9 +3979,10 @@ def t_refresh_background(t: T) -> None:
     m = re.search(r"refresh launched in the background \[pid (\d+)\]", errs)
     pid = int(m.group(1)) if m else 0
     try:
-        t.check(rc == 0 and m is not None and took < 3.5 and _alive(pid), f"it returns while the refresh runs: {took:.1f}s {errs}")
+        t.check(rc == 0 and m is not None and took < 45 and _alive(pid), f"it returns while the refresh runs: {took:.1f}s {errs}")
         t.check(pid > 0 and os.getsid(pid) == pid, "a session of its own: Ctrl-C at the caller does not reach it")
         t.check(f"its output: {t.dir}/log/my-otr.background.log" in errs, f"its output, beside the LOGFILE: {errs}")
+        _t_wait(lambda: bool(_t_lines(calls)))
         line = next((c for c in _t_lines(calls) if c.startswith("refresh ")), "")
         t.check(line.startswith("refresh slow --since 2026-07-01 @"), f"the same refresh, without --background: {line}")
         lock = t.dir / "rec.lock"
@@ -3969,6 +3992,7 @@ def t_refresh_background(t: T) -> None:
         t.check(rc == 1 and "a refresh is running already (pid=" in errs, f"one at a time: {errs}")
         lock.joinpath("owner").unlink()
         lock.rmdir()
+        _launch_wait = 60.0          # it returns as soon as the refresh ends, however long that one took to start
         rc, _, errs = t.run(["--config", str(conf), "refresh", "fails", "--background"])
         t.check(rc == 1 and "ended at once [rc 1]: ERROR 09999 [1]: a refresh that fails at once" in errs,
                 f"one that fails at once says why: {errs}")
@@ -4149,6 +4173,67 @@ def t_run_list(t: T) -> None:
                        (["a", "b"], "00116")):
         rc, out, errs = t.run(["--run-tests", *argv])
         t.check(rc == 1 and out == "" and f"ERROR {code} [1]" in errs, f"--run-tests {argv}: rc {rc}, {out!r} {errs!r}")
+    real = RUN_LIST["t_relative_date"]
+    RUN_LIST["t_relative_date"] = lambda t_: t_.check(False, "it printed:\nok 1 - t_version")
+    try:
+        rc, out, _ = t.run(["--run-tests=t_relative_date"])
+    finally:
+        RUN_LIST["t_relative_date"] = real
+    t.check(rc == 1 and out == f"1..1\nnot {one}#   it printed:\n#   ok 1 - t_version\n >>> self-test: 0 passed, 1 failed\n",
+            f"ADVERSARIAL: a finding that holds a TAP line is no result: {rc} {out!r}")
+
+
+BLOCK_STUB: Final = """\
+import os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+titles = sys.stdin.read().split() if sys.argv[1:] == ["--run-tests", "--titles", "/dev/stdin"] else []
+open(os.path.join(here, "block." + str(os.getpid())), "w").close()
+end = time.monotonic() + 60
+while len([x for x in os.listdir(here) if x.startswith("block.")]) < 2:
+    if time.monotonic() > end:
+        sys.exit("the other block never ran beside this one")
+    time.sleep(0.05)
+print(f"1..{len(titles)}")
+print("TESTS_JOBS", os.environ.get("TESTS_JOBS"), "for", *titles, file=sys.stderr, flush=True)
+if "t_relative_date" in titles:
+    print("not ok 1 - t_relative_date\\n#   why", flush=True)
+    os._exit(3)
+print(f"ok 1 - {titles[0]}\\n >>> self-test: 1 passed, 0 failed")
+"""
+
+
+def t_run_blocks(t: T) -> None:
+    """The tests run in $TESTS_JOBS parallel blocks and read as one run. The case:
+    2026-12-27, 47 tests in 3m29s on ada, one after the other."""
+    global _child
+    picked = ["t_relative_date", "t_record_lines", "t_search_filters"]
+    titles = t.dir / "titles"
+    titles.write_text("".join(f"{x}\n" for x in picked))
+    jobs = os.environ.get("TESTS_JOBS")
+    os.environ["TESTS_JOBS"] = "2"
+    try:
+        rc, out, _ = t.run(["--run-tests", "--titles", str(titles)])
+        lines = out.splitlines()
+        t.check(rc == 0 and lines[:1] == ["1..3"] and lines[-1:] == [" >>> self-test: 3 passed, 0 failed"]
+                and sorted(lines[1:-1]) == [f"ok {k} - {x}" for k, x in enumerate(picked, 1)],
+                f"one plan, each test once under its own number, one self-test line: rc {rc}, {out!r}")
+        (t.dir / "block.py").write_text(BLOCK_STUB)
+        _child = [sys.executable, str(t.dir / "block.py")]
+        rc, out, _ = t.run(["--run-tests", "--titles", str(titles)])
+    finally:
+        os.environ.pop("TESTS_JOBS")
+        if jobs is not None:
+            os.environ["TESTS_JOBS"] = jobs
+    lines = out.splitlines()
+    t.check("not ok 1 - t_relative_date\n#   why\n" in out and "ok 2 - t_record_lines" in lines,
+            f"two blocks side by side, a failure in one piece with its reason: {out!r}")
+    t.check("not ok 3 - t_search_filters\n#   its block ended [rc 3] before it reported\n" in out,
+            f"ADVERSARIAL: a test its block never came to is a failure, never left out: {out!r}")
+    t.check(rc == 1 and lines[:1] == ["1..3"] and lines[-1:] == [" >>> self-test: 1 passed, 2 failed"]
+            and len([x for x in lines if x.startswith((" >>> self-test:", "1.."))]) == 2,
+            f"one plan and one self-test line, the blocks' own left out: rc {rc}, {out!r}")
+    t.check("TESTS_JOBS 1 for t_relative_date t_search_filters" in lines and "TESTS_JOBS 1 for t_record_lines" in lines,
+            f"dealt in turn, no block deals again, what else a block says is kept: {out!r}")
 
 
 TESTS: Final[List[Callable[[T], None]]] = [
@@ -4160,7 +4245,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
     t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
-    t_run_list,
+    t_run_list, t_run_blocks,
 ]
 # the run list: each test's title -- the name of its function -- and that function
 RUN_LIST: Final[Dict[str, Callable[[T], None]]] = {f.__name__: f for f in TESTS}
@@ -4192,17 +4277,38 @@ def run_tests(args: Sequence[str]) -> int:
 
 
 def run_chosen(titles: Sequence[str], unknown: Sequence[str]) -> int:
-    """The tests TITLES name, each in a temp folder of its own, as TAP, their counts
-    in the last line. 1 when one failed, or when a title is UNKNOWN: a gate must
-    never pass on a test it did not run."""
+    """The tests TITLES name, as TAP, their counts in the last line: in as many
+    parallel blocks as $TESTS_JOBS says, else as the machine has cores. 1 when one
+    failed, or when a title is UNKNOWN: a gate must never pass on a test it did not
+    run."""
     defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n)}
     listed = {f.__name__ for f in TESTS}
     if defined != listed:
         print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
         return 1
     print(f"1..{len(titles)}", flush=True)
-    global _transport, _child, _site_conf, _fetch_retry_delay
-    real_child, real_site, real_delay = list(_child), _site_conf, _fetch_retry_delay
+    asked = os.environ.get("TESTS_JOBS", "")
+    jobs = min(len(titles), int(asked) if re.fullmatch(r"0*[1-9][0-9]*", asked) else os.cpu_count() or 2)
+    bad = run_blocks(titles, jobs) if jobs > 1 else run_here(titles)
+    if unknown:
+        print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+              f"{'; '.join(repr(x) for x in unknown[:3])}")
+    print(f" >>> self-test: {len(titles) - bad} passed, {bad} failed", flush=True)
+    return 1 if bad or unknown else 0
+
+
+def tap_result(k: int, title: str, found: Sequence[str]) -> str:
+    """Test K's result and what it FOUND wrong, as one piece: every line of a finding
+    is a comment, so none of them reads as a result."""
+    return "".join([f"{'not ok' if found else 'ok'} {k} - {title}\n",
+                    *(f"#   {line}\n" for b in found for line in b.splitlines() or [""])])
+
+
+def run_here(titles: Sequence[str]) -> int:
+    """TITLES one after the other in this process, each in a temp folder of its own;
+    how many failed."""
+    global _transport, _child, _site_conf, _fetch_retry_delay, _launch_wait
+    real_child, real_site, real_delay, real_wait = list(_child), _site_conf, _fetch_retry_delay, _launch_wait
     bad, home = 0, Path.cwd()
     for k, title in enumerate(titles, 1):
         with tempfile.TemporaryDirectory(prefix="my-otr-tests.") as d:
@@ -4218,18 +4324,90 @@ def run_chosen(titles: Sequence[str], unknown: Sequence[str]) -> int:
                 t.bad.extend(traceback.format_exc().splitlines())
             finally:
                 _transport = _urllib_transport
-                _child, _site_conf, _fetch_retry_delay = list(real_child), real_site, real_delay
+                _child, _site_conf = list(real_child), real_site
+                _fetch_retry_delay, _launch_wait = real_delay, real_wait
                 os.chdir(home)
                 OUT.__init__()
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {title}", flush=True)
-        for b in t.bad:
-            print(f"#   {b}")
+        sys.stdout.write(tap_result(k, title, t.bad))
+        sys.stdout.flush()
         bad += bool(t.bad)
-    if unknown:
-        print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
-              f"{'; '.join(repr(x) for x in unknown[:3])}")
-    print(f" >>> self-test: {len(titles) - bad} passed, {bad} failed", flush=True)
-    return 1 if bad or unknown else 0
+    return bad
+
+
+def run_blocks(titles: Sequence[str], jobs: int) -> int:
+    """TITLES dealt in turn into JOBS blocks, run side by side; how many failed. A
+    block is this tool as `--run-tests --titles` of its share, its results passed on
+    as they come. A test whose block ended before it reported has failed."""
+    number = {title: k for k, title in enumerate(titles, 1)}
+    left: Set[str] = set(titles)            # not reported yet
+    failed: Set[str] = set()
+    one_at_a_time = threading.Lock()
+
+    def say(piece: str) -> None:
+        with one_at_a_time:
+            sys.stdout.write(piece)
+            sys.stdout.flush()
+
+    def pass_on(p: "subprocess.Popen[str]", share: Sequence[str]) -> None:
+        """Block P's output until it ends: an ok at once, a failure as one piece with
+        its reasons, what is no TAP as one piece at the end."""
+        assert p.stdout is not None, "stdout is a pipe"
+        failure, other = "", ""
+        for line in p.stdout:
+            if failure and line.startswith("#"):
+                failure += line
+                continue
+            if failure:
+                say(failure)
+                failure = ""
+            m = re.fullmatch(r"(not ok|ok) \d+ - (\S+)\n", line)
+            if m and m.group(2) in share and m.group(2) in left:
+                title = m.group(2)
+                left.remove(title)
+                result = f"{m.group(1)} {number[title]} - {title}\n"
+                if m.group(1) == "ok":
+                    say(result)
+                else:
+                    failed.add(title)
+                    failure = result
+            elif not re.match(r"1\.\.\d+$| >>> self-test: ", line):
+                other += line if line.endswith("\n") else line + "\n"
+        rc = p.wait()
+        say(failure + "".join(tap_result(number[x], x, [f"its block ended [rc {rc}] before it reported"])
+                              for x in share if x in left) + other)
+
+    blocks: List["subprocess.Popen[str]"] = []
+    readers: List[threading.Thread] = []
+    try:
+        for b in range(jobs):
+            share = titles[b::jobs]
+            p = subprocess.Popen([*_child, "--run-tests", "--titles", "/dev/stdin"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                 env={**os.environ, "TESTS_JOBS": "1"})
+            blocks.append(p)
+            assert p.stdin is not None, "stdin is a pipe"
+            with contextlib.suppress(BrokenPipeError), p.stdin:      # a block that died already: pass_on says so
+                p.stdin.write("".join(f"{x}\n" for x in share))
+            readers.append(threading.Thread(target=pass_on, args=(p, share), daemon=True))
+            readers[-1].start()
+        for r in readers:
+            r.join()
+    finally:
+        end_blocks(blocks)
+    return len(failed | left)
+
+
+def end_blocks(blocks: Sequence["subprocess.Popen[str]"]) -> None:
+    """None of BLOCKS outlives the run. After a Ctrl-C, which a terminal sends them
+    too, each has 3 s to remove its test's folder, then is told again, then killed."""
+    for told in (None, signal.SIGINT, signal.SIGKILL):
+        end = time.monotonic() + 3
+        for p in blocks:
+            if told is not None and p.poll() is None:
+                p.send_signal(told)
+        for p in blocks:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=max(0.0, end - time.monotonic()))
 
 
 def needs_venv(argv: Sequence[str]) -> bool:
