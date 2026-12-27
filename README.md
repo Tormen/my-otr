@@ -206,6 +206,9 @@ Usage
                                (LITTLE_SNITCH) -- bare my-otr shows if any is missing
       --test-mail              one mail through FAIL_MAIL_CMD, the failure mail's path
       --run-tests [<FILTER>]   the built-in tests (TAP) -- all, or those whose name holds FILTER
+      --run-tests --list | --titles <FILE>
+                               the run list, one `<title> TAB <function>` a line / exactly
+                               the tests whose titles FILE lists, one a line
       --version                the exact build
       -h, --help               this
 

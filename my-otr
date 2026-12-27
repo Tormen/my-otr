@@ -2591,6 +2591,9 @@ OPTIONS
                            (LITTLE_SNITCH) -- bare my-otr shows if any is missing
   --test-mail              one mail through FAIL_MAIL_CMD, the failure mail's path
   --run-tests [<FILTER>]   the built-in tests (TAP) -- all, or those whose name holds FILTER
+  --run-tests --list | --titles <FILE>
+                           the run list, one `<title> TAB <function>` a line / exactly
+                           the tests whose titles FILE lists, one a line
   --version                the exact build
   -h, --help               this
 
@@ -2728,7 +2731,7 @@ def create_config(target: Optional[str]) -> int:
 def run(argv: Sequence[str]) -> int:
     first, _, value = (argv[0] if argv else "").partition("=")
     if first == "--run-tests":
-        return run_tests(argv[1] if len(argv) > 1 else "")
+        return run_tests([*([value] if value else []), *argv[1:]])
     if first == "--version":
         OUT.result(version_line())
         return 0
@@ -4120,6 +4123,34 @@ def t_log_header_survives_cwd_error(t: T) -> None:
             f"search survives getcwd EINTR: rc={rc} errs={errs} log={logged[:200]}")
 
 
+def t_run_list(t: T) -> None:
+    """my-rollout's runner contract: --list gives the run list, --titles FILE runs
+    exactly its titles. The case: 2026-12-27, 47 tests in 3m29s on every commit."""
+    rc, out, _ = t.run(["--run-tests", "--list"])
+    rows = [x.split("\t") for x in out.splitlines()]
+    t.check(rc == 0 and len(rows) == len(TESTS) and all(len(r) == 2 and callable(globals().get(r[1])) for r in rows),
+            f"one '<title> TAB <a function it defines>' per test: rc {rc}, {len(rows)} lines for {len(TESTS)}")
+    one = "ok 1 - t_relative_date\n"
+    titles = t.dir / "titles"
+    titles.write_text("t_relative_date\nt_no_such_test\n\nt_relative_date\n")
+    rc, out, _ = t.run(["--run-tests", "--titles", str(titles)])
+    t.check(rc == 1 and out == f"1..1\n{one} >>> --titles: 1 title(s) name no test of the run list -- 't_no_such_test'\n"
+            " >>> self-test: 1 passed, 0 failed\n",
+            f"ADVERSARIAL: a title no test has is said and fails the run; the known one runs once: rc {rc}, {out!r}")
+    titles.write_text("t_relative_date\n")
+    rc, out, _ = t.run(["--run-tests", "--titles", str(titles)])
+    t.check(rc == 0 and out == f"1..1\n{one} >>> self-test: 1 passed, 0 failed\n", f"exactly its titles: {rc} {out!r}")
+    titles.write_text("")
+    rc, out, _ = t.run(["--run-tests", "--titles", str(titles)])
+    t.check(rc == 0 and out == "1..0\n >>> self-test: 0 passed, 0 failed\n", f"an empty FILE runs none and passes: {rc} {out!r}")
+    rc, out, _ = t.run(["--run-tests=t_relative_date"])
+    t.check(rc == 0 and out.startswith(f"1..1\n{one}"), f"a FILTER after '=' is one too, not the whole suite: {rc} {out[:200]!r}")
+    for argv, code in ((["--titles", str(t.dir / "absent")], "00115"), (["--titles"], "00114"), (["--list", "x"], "00113"),
+                       (["a", "b"], "00116")):
+        rc, out, errs = t.run(["--run-tests", *argv])
+        t.check(rc == 1 and out == "" and f"ERROR {code} [1]" in errs, f"--run-tests {argv}: rc {rc}, {out!r} {errs!r}")
+
+
 TESTS: Final[List[Callable[[T], None]]] = [
     t_search_best_quality, t_search_filters, t_search_fails_loud, t_fetch_retries, t_search_key_off_output,
     t_get_name_forms, t_get_downloads_off_argv, t_get_duplicates, t_decode_otr2, t_decode_otr2_wrong_checksum,
@@ -4129,21 +4160,51 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
     t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
+    t_run_list,
 ]
+# the run list: each test's title -- the name of its function -- and that function
+RUN_LIST: Final[Dict[str, Callable[[T], None]]] = {f.__name__: f for f in TESTS}
 
 
-def run_tests(name_filter: str) -> int:
+def run_tests(args: Sequence[str]) -> int:
+    """`--run-tests [<FILTER>]`: the tests whose title holds FILTER. `--list`: the
+    run list, nothing run. `--titles FILE`: exactly the tests FILE names, each once.
+    The last two are my-rollout's runner contract: its commit gate picks the titles
+    a change needs."""
+    if args[:1] == ["--list"]:
+        if len(args) > 1:
+            err("00113", f"--run-tests --list takes no argument, got {len(args) - 1}")
+        sys.stdout.write("".join(f"{title}\t{f.__name__}\n" for title, f in RUN_LIST.items()))
+        return 0
+    if args[:1] == ["--titles"]:
+        if len(args) != 2:
+            err("00114", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+        try:
+            lines = Path(args[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as e:
+            err("00115", f"--run-tests --titles: '{args[1]}' cannot be read ({e.strerror}) -- name a file of test "
+                         "titles, one a line")
+        want = list(dict.fromkeys(x for x in lines if x.strip()))
+        return run_chosen([x for x in want if x in RUN_LIST], [x for x in want if x not in RUN_LIST])
+    if len(args) > 1:
+        err("00116", f"--run-tests takes at most one FILTER, got {len(args)}")
+    return run_chosen([x for x in RUN_LIST if (args[0] if args else "") in x], [])
+
+
+def run_chosen(titles: Sequence[str], unknown: Sequence[str]) -> int:
+    """The tests TITLES name, each in a temp folder of its own, as TAP, their counts
+    in the last line. 1 when one failed, or when a title is UNKNOWN: a gate must
+    never pass on a test it did not run."""
     defined = {n for n in globals() if re.fullmatch(r"t_[a-z0-9_]+", n)}
     listed = {f.__name__ for f in TESTS}
     if defined != listed:
         print(f"Bail out! test functions and TESTS differ: {sorted(defined ^ listed)}")
         return 1
-    chosen = [f for f in TESTS if name_filter in f.__name__]
-    print(f"1..{len(chosen)}", flush=True)
+    print(f"1..{len(titles)}", flush=True)
     global _transport, _child, _site_conf, _fetch_retry_delay
     real_child, real_site, real_delay = list(_child), _site_conf, _fetch_retry_delay
     bad, home = 0, Path.cwd()
-    for k, test in enumerate(chosen, 1):
+    for k, title in enumerate(titles, 1):
         with tempfile.TemporaryDirectory(prefix="my-otr-tests.") as d:
             t = T(Path(d).resolve())
             os.chdir(t.dir)
@@ -4151,7 +4212,7 @@ def run_tests(name_filter: str) -> int:
             _site_conf = t.dir / "site.conf"      # the test's own, not the machine's: none until a test writes it
             _fetch_retry_delay = 0.0
             try:
-                test(t)
+                RUN_LIST[title](t)
             except Exception as e:   # a test that crashes fails, and the next one runs
                 t.bad.append(f"crashed: {type(e).__name__}: {e}")
                 t.bad.extend(traceback.format_exc().splitlines())
@@ -4160,11 +4221,15 @@ def run_tests(name_filter: str) -> int:
                 _child, _site_conf, _fetch_retry_delay = list(real_child), real_site, real_delay
                 os.chdir(home)
                 OUT.__init__()
-        print(f"{'not ok' if t.bad else 'ok'} {k} - {test.__name__}", flush=True)
+        print(f"{'not ok' if t.bad else 'ok'} {k} - {title}", flush=True)
         for b in t.bad:
             print(f"#   {b}")
         bad += bool(t.bad)
-    return 1 if bad else 0
+    if unknown:
+        print(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+              f"{'; '.join(repr(x) for x in unknown[:3])}")
+    print(f" >>> self-test: {len(titles) - bad} passed, {bad} failed", flush=True)
+    return 1 if bad or unknown else 0
 
 
 def needs_venv(argv: Sequence[str]) -> bool:

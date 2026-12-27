@@ -1,0 +1,11 @@
+# <definition> TAB <test title> TAB <the case>: a test tied to a definition it reaches only by running
+# my-otr as a program, which a commit gate cannot see in the text of the test.
+launcher	t_ctrl_c	the __main__ block: the SIGINT handler, main's exit status
+launcher	t_bootstrap	the __main__ block: --run-tests enters the venv first
+launcher	t_venv_only_to_decode	the __main__ block: --help and --version never enter it
+bootstrap	t_bootstrap	runs only as a program without its venv
+build_venv	t_bootstrap	the venv built whole or not at all, a failing pip, a SIGTERM
+_Terminated	t_bootstrap	a SIGTERM during the setup
+VENV_DEPS	t_bootstrap	what the setup installs
+run_tests	t_run_list	runs only as my-otr --run-tests
+run_chosen	t_run_list	runs only as my-otr --run-tests
