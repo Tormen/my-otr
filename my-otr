@@ -21,6 +21,7 @@ import array
 import base64
 import contextlib
 import datetime
+import fcntl
 import getpass
 import hashlib
 import http.cookiejar
@@ -33,6 +34,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1883,15 +1885,35 @@ def found_now(s: Settings, rec: Programmed, words: Sequence[str]) -> Optional[Tu
     return res[0], [ln.strip() for ln in res[1].splitlines() if ln.strip()]
 
 
+def stderr_file() -> Optional[Path]:
+    """The file this run's stderr goes to (launchd's, a redirection's), None
+    when it is no file: it alone also holds what the children and
+    RUN_AFTER_REFRESH print."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        fd = sys.stderr.fileno()
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
+    except (OSError, ValueError):
+        return None
+
+
 def mail_failure(s: Settings, text: str) -> None:
     """A run nobody watches mails its failure; one on a terminal does not."""
     if sys.stderr.isatty() or not s.fail_mail_cmd:
         return
     host = socket.gethostname().split(".")[0]
     body = f"{text}\n\nhost: {host}\nlog:  {OUT.log.name if OUT.log is not None else 'none'}"
-    if OUT.log is not None:
+    printed = stderr_file()
+    if printed is not None:
+        body += f"\nwhat it and its commands printed: {printed}"
+    tail = printed or (Path(OUT.log.name) if OUT.log is not None else None)
+    if tail is not None:
         with contextlib.suppress(OSError):
-            body += "\n\nend of the log:\n" + "\n".join(Path(OUT.log.name).read_text(encoding="utf-8").splitlines()[-40:])
+            body += (f"\n\nend of {tail}:\n"
+                     + "\n".join(tail.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]))
     try:
         rc = subprocess.run([*s.fail_mail_cmd, f"{SCRIPT_NAME} refresh FAILED on {host}", body],
                             stdin=subprocess.DEVNULL).returncode
@@ -2009,6 +2031,7 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
                 continue
             fetched += len(names)
             OUT.msg(f" >>> {rec.search}: fetched {len(names)} [{of}, rc 0]")
+        after_failed = ""        # no recording's failure: said beside their count, never in it
         if not dry and fetched and s.run_after_refresh:
             phase("running RUN_AFTER_REFRESH")
             for cmd in s.run_after_refresh:
@@ -2019,17 +2042,21 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
                     OUT.warn(f"RUN_AFTER_REFRESH: {e.strerror or e}")
                 OUT.msg(f" >>> RUN_AFTER_REFRESH: {shlex.join(cmd)} [rc {rc}]")
                 if rc != 0:
-                    failures.append(f"  RUN_AFTER_REFRESH {shlex.join(cmd)} failed [rc {rc}]")
+                    after_failed = f"RUN_AFTER_REFRESH failed [rc {rc}]: {shlex.join(cmd)}"
                     break
         elif not dry and s.run_after_refresh:
             OUT.det("    > nothing new fetched -- RUN_AFTER_REFRESH skipped")
         phase("finishing")
-        OUT.msg(f" >>> refresh: done [{done} recording(s), {len(failures)} failed]")
-        if failures:
-            head = (f"\n  EVERY search failed ({failed_searches} of {searched}): OTR was out of reach for this run -- "
-                    f"the network, or a firewall prompt nobody answered"
+        OUT.msg(f" >>> refresh: done [{done} recording(s), {len(failures)} failed"
+                f"{'; ' + after_failed if after_failed else ''}]")
+        if failures or after_failed:
+            head = (f"\n  EVERY search failed ({failed_searches} of {searched}): one cause for all, likely -- the "
+                    f"network, a firewall prompt nobody answered, or my-otr itself; the searches' own ERROR lines say which"
                     if searched > 1 and failed_searches == searched else "")
-            text_ = f"{len(failures)} of {done} recording(s) failed:{head}\n" + "\n".join(failures)
+            text_ = "; ".join(x for x in (f"{len(failures)} of {done} recording(s) failed" if failures else "",
+                                          after_failed) if x)
+            if failures:
+                text_ += f":{head}\n" + "\n".join(failures)
             mail_failure(s, text_)
             err("00083", text_)
     return 0
@@ -3718,6 +3745,14 @@ def t_run_after_refresh(t: T) -> None:
         rc, _, errs = t.run(["--config", str(conf), "refresh"])
     t.check(rc == 1 and _t_lines(log) == ["s1:ok"] and "failed [rc 2]" in errs,
             f"first failing stops the chain and fails refresh: {_t_lines(log)} {errs}")
+    # a nightly run: every recording was fine, only the command after it failed
+    mail = "\n".join(_t_lines(t.dir / "mails"))
+    said = f"RUN_AFTER_REFRESH failed [rc 2]: {t.dir}/s1 ok"
+    t.check(f"ERROR 00083 [1]: {said}" in errs and f"refresh: done [1 recording(s), 0 failed; {said}]" in errs
+            and said in mail and "1 of 1 recording(s) failed" not in errs + mail,
+            f"a failed RUN_AFTER_REFRESH is no failed recording: {errs} {mail}")
+    _, out, _ = t.run(["--config", str(conf), "status"])
+    t.check("1 recording(s), 0 failed" in out and f"    > ERROR 00083: {said}" in out, f"status says the same: {out}")
     # partial get failure: decoded .mp4 triggers, undecoded .otr2 alone does not
     stub = t.dir / "partial.py"
     stub.write_text(
@@ -3832,7 +3867,20 @@ def t_refresh_all_failed(t: T) -> None:
     _t_child(t)
     conf = _t_rec_config(t, "record a/ 'alpha broken'\nrecord b/ 'beta broken'\n")
     rc, _, errs = t.run(["--config", str(conf), "refresh"])
-    t.check(rc == 1 and "EVERY search failed (2 of 2): OTR was out of reach" in errs, errs)
+    t.check(rc == 1 and "EVERY search failed (2 of 2): one cause for all, likely" in errs
+            and "OTR was out of reach" not in errs, f"a cause nobody saw is not stated: {errs}")
+
+
+def t_failure_mail_output(t: T) -> None:
+    """The mail ends with what the run AND its commands printed: launchd's
+    file, which holds the reason; the LOGFILE never sees a command's output."""
+    s = load_settings(str(_t_rec_config(t, "")))
+    printed = t.dir / "launchd.log"
+    with open(printed, "w", encoding="utf-8") as fh, contextlib.redirect_stderr(fh):
+        subprocess.run(["sh", "-c", "echo 'Done: 3 sorted, 5 failed'"], stdout=fh, check=True)
+        mail_failure(s, "x failed")
+    mail = "\n".join(_t_lines(t.dir / "mails"))
+    t.check("Done: 3 sorted, 5 failed" in mail and "launchd.log" in mail, f"the reason is in the mail: {mail}")
 
 
 def t_refresh_outdated(t: T) -> None:
@@ -4079,7 +4127,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
     t_config_offer_names_only_searched_paths,
     t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
-    t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed,
+    t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
 ]
 

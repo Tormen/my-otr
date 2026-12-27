@@ -61,9 +61,10 @@ must be able to write them.
   it). Each search and get runs as a child with its own timeout
   (`SEARCH_TIMEOUT`, `GET_TIMEOUT`): a hung one is killed with all it started.
   One failing never stops the others; the run fails at the end and, when
-  nobody watches, mails through `FAIL_MAIL_CMD`. When every search fails, the
-  first line says OTR was out of reach -- the network, or a firewall prompt
-  nobody answered.
+  nobody watches, mails through `FAIL_MAIL_CMD`, with the last 40 lines the
+  run and its commands printed (its stderr's file, else the `LOGFILE`). When
+  every search fails, it says so: one cause for all, likely -- the network, a
+  firewall prompt nobody answered, or my-otr itself.
 - Before a download, refresh looks for the recording in the whole library
   (`LIBRARY_DIR`, and every absolute record folder): any file whose name
   carries OTR's `_YY.MM.DD_HH-MM_<channel>_<minutes>_TVOON_DE` -- the part a
@@ -88,7 +89,8 @@ must be able to write them.
   longer searched, and named in each run -- "please check/remove". my-otr
   never removes a line itself.
 - `RUN_AFTER_REFRESH`: a command (or commands joined by `&&`) run after
-  `refresh` when at least one new recording was fetched.
+  `refresh` when at least one new recording was fetched. Its failure fails the
+  run and is named with its exit code, never counted as a failed recording.
 - `my-otr list` shows the lines; bare `my-otr` the state -- the recordings,
   the nightly job, the last run.
 - `my-otr --install` (root) writes the LaunchDaemon: daily at `RUN_AT` as
