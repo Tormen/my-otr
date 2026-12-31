@@ -13,7 +13,7 @@ scriptable, e.g. to fetch the new episodes of your shows every night.
   (before). The decoded file keeps OTR's name with its container's extension
   (`..._TVOON_DE.HQ.mp4`), is checked against the checksum OTR sends, and stays
   byte for byte the recording: my-otr adds no watermark.
-- Programmed recordings: `record` a show (every day it is on) or a one-off (a
+- Programmed recordings: `rec add` a show (every day it is on) or a one-off (a
   date, a range), and `refresh` fetches the new ones into each one's folder --
   nightly, as a LaunchDaemon on macOS (`--install`).
 
@@ -44,18 +44,28 @@ Install
 Programmed recordings
 ---------------------
 
-`my-otr record <FOLDER> <TITLE> [<FILTER>..] [--max <N>]` takes the same words
-as `search`, shows what the search finds now, and adds one `record` line to
-`RECORDINGS_FILE` (default `~/.my-otr.recordings`; an editor is as good -- the
-file explains itself), the folder and the title always in `''`. FOLDER is
-absolute, or below `LIBRARY_DIR`. The lines are a file of their own, not part
-of the config: a site's config is often root's, while `record` runs as you and
-must be able to write them.
+`my-otr rec` shows them, numbered in their file's order; `rec add`, `rec set`
+and `rec rm` change them (`record` is the same command as `rec`):
 
-    my-otr record 'series/bares/' 'bares fuer rares' @zdf '>8d' @15:05        # every day it is on
-    my-otr record 'series/heute/' 'heute show' @zdf '>7d' --max 2             # weekly, 2 at most
-    my-otr record '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15 --max 1    # one evening
+    $ my-otr rec
+    1  series/bares/    'bares fuer rares' @zdf '>8d' @15:05
+    2  series/heute/    'heute show' @zdf '>7d' --max 2
+    3  /Volumes/films/  'tatort' @ard @2026-11-03 @20:15 --max 1
 
+    my-otr rec add 'series/quiz/' 'das quiz' @ard '>8d' '>19h'          # every day it is on
+    my-otr rec add '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15   # one evening
+    my-otr rec set 2 series/heute/ 'heute show' @zdf '>7d' --max 1      # the whole line anew
+    my-otr rec rm 3                                                     # the ones after it move up
+
+- `rec add <FOLDER> <TITLE> [<FILTER>..] [--max <N>]` takes the same words as
+  `search`, shows what the search finds now, and adds one `record` line to
+  `RECORDINGS_FILE` (default `~/.my-otr.recordings`; an editor is as good -- the
+  file explains itself). FOLDER is absolute, or below `LIBRARY_DIR`. A search
+  that fails changes nothing. `rec set <n> ...` does the same in the place of
+  recording `<n>`. `set` and `rm` show the line that was there, and leave every
+  other line, your comments too, as it is.
+- The lines are a file of their own, not part of the config: a site's config is
+  often root's, while `rec add` runs as you and must be able to write them.
 - `my-otr refresh` searches each recording and gets the new ones into its
   folder (`--dry-run`: search only; `refresh <TEXT>`: only the lines holding
   it). Each search and get runs as a child with its own timeout
@@ -86,13 +96,12 @@ must be able to write them.
   each failure), or STOPPED -- killed before it finished. Every refresh keeps
   this in `<RECORDINGS_FILE>.status`, rewritten at each step.
 - A one-off more than `PAST_AFTER_DAYS` (7) after its last day is outdated: no
-  longer searched, and named in each run -- "please check/remove". my-otr
-  never removes a line itself.
+  longer searched, and named in each run -- "please check/remove". Only
+  `rec rm` removes a line.
 - `RUN_AFTER_REFRESH`: a command (or commands joined by `&&`) run after
   `refresh` when at least one new recording was fetched. Its failure fails the
   run and is named with its exit code, never counted as a failed recording.
-- `my-otr list` shows the lines; bare `my-otr` the state -- the recordings,
-  the nightly job, the last run.
+- Bare `my-otr` shows the state: the recordings, the nightly job, the last run.
 - `my-otr --install` (root) writes the LaunchDaemon: daily at `RUN_AT` as
   `RUN_AS`, or through `FDA_LAUNCHER` -- a launcher that runs my-otr with Full
   Disk Access and drops to its own user. Its stdout and stderr go to
@@ -149,14 +158,20 @@ Usage
       login                           log in to otr.datenkeller.net (get does)
 
     PROGRAMMED RECORDINGS -- RECORDINGS_FILE, one `record` line each
-      record <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
+      rec                             the recordings programmed (not OTR's: search
+                                      finds those), numbered in the file's order; an
+                                      outdated one is marked. `record` is the same
+                                      command, in every form
+      rec add <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
                                       program a recording: FOLDER absolute, or below
                                       LIBRARY_DIR; TITLE and FILTERs as for search
                                       ('>8d' recurring, @DATE or a range one-off);
                                       --max: at most N new ones a refresh. Shows what
                                       the search finds now, then adds the line
-      list                            the recordings programmed (not OTR's: search
-                                      finds those); an outdated one is marked
+      rec set <n> <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
+                                      the same, in the place of recording <n>
+      rec rm <n>                      remove recording <n>: the ones after it move up
+                                      by one. set and rm show the line that was there
       refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background] [--cpu-budget]
                                       each recording: search, then get the new ones
                                       into its folder -- new: no file anywhere below
@@ -227,4 +242,4 @@ Usage
     EXAMPLES
       my-otr search "bares fuer rares" @zdf '>2026-02-28' @15:05
       my-otr search "bares fuer rares" | my-otr get
-      my-otr record '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15 --max 1
+      my-otr rec add '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15 --max 1

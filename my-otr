@@ -267,9 +267,9 @@ DEFAULT_DECODE_OUTP_DIR=""
 COOKIE_FILE="$HOME/.my-otr.cookies"
 
 ## --- refresh: the programmed recordings, fetched nightly ----------------
-## the `record` lines (my-otr record adds them; my-otr list shows them) -- a
-## file of their own, not lines in this config: a site's config is often
-## root's, while `record` runs as you and must be able to write its lines
+## the `record` lines (my-otr rec shows them; rec add, set and rm change them)
+## -- a file of their own, not lines in this config: a site's config is often
+## root's, while `rec add` runs as you and must be able to write its lines
 RECORDINGS_FILE="$HOME/.my-otr.recordings"
 ## where a relative <FOLDER> of a `record` line lies ("": only absolute ones)
 LIBRARY_DIR=""
@@ -1533,12 +1533,13 @@ def cmd_decode(s: Settings, args: Sequence[str], force: bool) -> int:
 
 
 
-# --- 7. programmed recordings: record, list, refresh, the nightly job -------
+# --- 7. programmed recordings: rec, refresh, the nightly job ----------------
 
 RECORDINGS_HEAD: Final = """\
 ## my-otr's programmed recordings -- one `record` line each. my-otr READS
-## this file, it never runs it; `my-otr record ...` adds a line, an editor
-## is as good. `my-otr list` shows them, `my-otr refresh` fetches them.
+## this file, it never runs it. `my-otr rec` shows them, numbered; `rec add`,
+## `rec set` and `rec rm` change them, an editor is as good; `my-otr refresh`
+## fetches them.
 ##
 ## record <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
 ##   <FOLDER>  where the recordings go: absolute, or below LIBRARY_DIR; made when missing
@@ -1564,7 +1565,8 @@ RECORDINGS_HEAD: Final = """\
 class Programmed:
     """One `record` line: where the recordings go, the search, how many."""
 
-    where: str                      # "<file>:<line>", or "the command line"
+    where: str                      # "<file>:<line>", or the command it was typed with
+    row: int                        # its line in RECORDINGS_FILE, the first is 1; 0: typed, not in it yet
     folder_text: str                # as written
     folder: Path
     words: Tuple[str, ...]          # the search's own words: title and filters
@@ -1575,23 +1577,29 @@ class Programmed:
     def search(self) -> str:
         return shlex.join(self.words)
 
-    def line(self) -> str:
-        """The line as written back: the folder and the title always in '' (one
-        look tells them apart), the filters quoted only where the shell needs it."""
-        def sq(w: str) -> str:
-            return "'" + w.replace("'", "'\"'\"'") + "'"
+    @staticmethod
+    def _quoted(w: str) -> str:
+        return "'" + w.replace("'", "'\"'\"'") + "'"
+
+    def what(self) -> str:
+        """The words after the folder: the title always in '', the filters quoted
+        only where the shell needs it."""
         title, *filters = self.words
-        return " ".join(["record", sq(self.folder_text), sq(title),
-                         *(shlex.quote(w) for w in filters),
+        return " ".join([self._quoted(title), *(shlex.quote(w) for w in filters),
                          *(["--max", str(self.max)] if self.max is not None else [])])
+
+    def line(self) -> str:
+        """The line as written back: the folder always in '' too, so one look
+        tells it from the title."""
+        return f"record {self._quoted(self.folder_text)} {self.what()}"
 
     def outdated(self, s: Settings, today: datetime.date) -> bool:
         """A one-off whose last day is more than PAST_AFTER_DAYS ago (#47)."""
         return self.last_day is not None and (today - self.last_day).days > s.past_after_days
 
 
-def parse_record(s: Settings, words: Sequence[str], where: str) -> Programmed:
-    """The words after `record`, checked once: --max, the folder, the search."""
+def parse_record(s: Settings, words: Sequence[str], where: str, row: int = 0) -> Programmed:
+    """The words after `record` or `rec add`, checked once: --max, the folder, the search."""
     rest: List[str] = []
     most: Optional[int] = None
     it = iter(words)
@@ -1605,7 +1613,7 @@ def parse_record(s: Settings, words: Sequence[str], where: str) -> Programmed:
         else:
             rest.append(w)
     if len(rest) < 2:
-        err("00070", f"{where}: record <FOLDER> <TITLE> [<FILTER>..] [--max <N>] -- {shlex.join(words)[:80]}")
+        err("00070", f"{where}: needs <FOLDER> <TITLE> [<FILTER>..] [--max <N>], got: {shlex.join(words)[:80]}")
     folder_text, search = rest[0], tuple(rest[1:])
     if folder_text.startswith("/"):
         folder = Path(folder_text)
@@ -1617,7 +1625,7 @@ def parse_record(s: Settings, words: Sequence[str], where: str) -> Programmed:
         filters = parse_filters(search)
     except OtrError as e:
         raise OtrError(e.code, f"{where}: {e.text}") from e
-    return Programmed(where, folder_text, folder, search, most, filters.day_till)
+    return Programmed(where, row, folder_text, folder, search, most, filters.day_till)
 
 
 def read_recordings(s: Settings) -> List[Programmed]:
@@ -1639,8 +1647,43 @@ def read_recordings(s: Settings) -> List[Programmed]:
             continue
         if words[0] != "record":
             err("00074", f"{where}: not a `record` line -- {raw.strip()[:80]}")
-        found.append(parse_record(s, words[1:], where))
+        found.append(parse_record(s, words[1:], where, n))
     return found
+
+
+def edit_recordings(s: Settings, row: int, line: str) -> str:
+    """RECORDINGS_FILE with LINE in the place of its line ROW ("": that line
+    removed; ROW 0: LINE added at the end), every other byte as it was. The line
+    that stood there is returned. A link stays a link: its target is replaced."""
+    f = Path(os.path.realpath(s.recordings_file))
+    lines: List[str]
+    mode: Optional[int] = None
+    try:
+        with f.open(encoding="utf-8", newline="") as h:
+            lines = h.read().splitlines(keepends=True)
+        mode = stat.S_IMODE(f.stat().st_mode)
+    except FileNotFoundError:
+        lines = [*RECORDINGS_HEAD.splitlines(keepends=True)]
+    was = ""
+    if row:
+        old = lines[row - 1]
+        was = old.splitlines()[0]
+        lines[row - 1] = line + old[len(was):] if line else ""
+    else:
+        if lines and lines[-1].splitlines()[0] == lines[-1]:      # the last line has no newline
+            lines[-1] += "\n"
+        lines.append(line + "\n")
+    new = f.with_name(f".{f.name}.{os.getpid()}.new")
+    try:
+        with new.open("w", encoding="utf-8", newline="") as h:
+            h.write("".join(lines))
+        if mode is not None:
+            new.chmod(mode)
+        os.replace(new, f)
+    finally:
+        with contextlib.suppress(OSError):
+            new.unlink()
+    return was
 
 
 def lock_dir(s: Settings) -> Path:
@@ -1958,11 +2001,11 @@ def cmd_refresh(s: Settings, args: Sequence[str]) -> int:
             err("00080", f"--since '{v}' -- a date, YYYY-MM-DD")
     recs = read_recordings(s)
     if not recs:
-        err("00081", f"no recordings in {s.recordings_file} -- `{SCRIPT_NAME} record ...` adds one")
+        err("00081", f"no recordings in {s.recordings_file} -- `{SCRIPT_NAME} rec add ...` adds one")
     unknown = [x for x in texts if not any(x in r.line() for r in recs)]
     if unknown:
         names = "', '".join(unknown)
-        err("00082", f"no recording holds '{names}' -- `{SCRIPT_NAME} list` shows them")
+        err("00082", f"no recording holds '{names}' -- `{SCRIPT_NAME} rec` shows them")
     chosen = [r for r in recs if not texts or any(x in r.line() for x in texts)]
     if "--background" in args:
         return launch_refresh(s, [a for a in args if a != "--background"])
@@ -2174,48 +2217,74 @@ def cmd_status(s: Settings) -> int:
     return 0
 
 
-def cmd_record(s: Settings, args: Sequence[str]) -> int:
-    """Add a recording: check the line, search once, then append it (#50)."""
-    rec = parse_record(s, args, "the command line")
-    line = rec.line()
+def cmd_rec(s: Settings, args: Sequence[str]) -> int:
+    """`rec` shows the programmed recordings, numbered in the file's order;
+    `rec add`, `rec set <n>` and `rec rm <n>` change them."""
+    if not args:
+        return show_recordings(s)
+    verb, words = args[0], args[1:]
+    if verb not in ("add", "set", "rm"):
+        err("00089", f"rec takes add, set or rm, not '{verb}' -- `{SCRIPT_NAME} rec` shows the recordings")
     with recordings_lock(s):
-        if any(r.line() == line for r in read_recordings(s)):
-            OUT.msg(f" >>> already programmed: {line}")
-            return 0
-        found = found_now(s, rec, rec.words)
-        if found is None:
-            OUT.warn(f"the search gave no answer within SEARCH_TIMEOUT={s.search_timeout}s -- recorded anyway")
-        elif found[0] != 0:
-            err("00089", f"the search failed [rc {found[0]}] -- nothing recorded: {rec.search}")
-        elif found[1]:
-            OUT.msg(f" >>> found {len(found[1])} now:")
-            for n in found[1]:
-                OUT.msg(f"    > {n}")
-        else:
-            OUT.msg(" >>> nothing found yet")
-        f = s.recordings_file
-        try:
-            old = f.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            old = RECORDINGS_HEAD
-        new = f.with_name(f".{f.name}.{os.getpid()}.new")
-        try:
-            new.write_text(old + ("" if old.endswith("\n") or not old else "\n") + line + "\n", encoding="utf-8")
-            os.replace(new, f)
-        finally:
-            with contextlib.suppress(OSError):
-                new.unlink()
-    OUT.msg(f" >>> recorded: {line}  [{f}]")
+        recs = read_recordings(s)
+        if verb == "add":
+            return program(s, recs, 0, words)
+        n = recording_number(recs, verb, words)
+        if verb == "set":
+            return program(s, recs, n, words[1:])
+        if len(words) > 1:
+            err("00091", f"rec rm takes one number, got: {shlex.join(words)[:80]}")
+        was = edit_recordings(s, recs[n - 1].row, "")
+    OUT.msg(f" >>> removed {n}: {was}  [{s.recordings_file}]")
     return 0
 
 
-def cmd_list(s: Settings) -> int:
+def show_recordings(s: Settings) -> int:
+    """Each recording as `<n>  <FOLDER>  <TITLE> ..`: the words `rec set <n>` takes."""
     recs = read_recordings(s)
     today = datetime.date.today()
-    for r in recs:
-        OUT.result(r.line() + ("   outdated -- please check/remove" if r.outdated(s, today) else ""))
+    folders = [shlex.quote(r.folder_text) for r in recs]
+    wide, digits = max(map(len, folders), default=0), len(str(len(recs)))
+    for n, (r, folder) in enumerate(zip(recs, folders), 1):
+        OUT.result(f"{n:>{digits}}  {folder:<{wide}}  {r.what()}"
+                   + ("   outdated -- please check/remove" if r.outdated(s, today) else ""))
     old = sum(1 for r in recs if r.outdated(s, today))
     OUT.msg(f" >>> {len(recs)} recording(s) in {s.recordings_file}" + (f", {old} outdated" if old else ""))
+    return 0
+
+
+def recording_number(recs: Sequence[Programmed], verb: str, words: Sequence[str]) -> int:
+    """The <n> of `rec set <n> ..` and `rec rm <n>`: the number of one of RECS."""
+    text = words[0] if words else ""
+    if not re.fullmatch(r"[0-9]{1,9}", text) or not 1 <= int(text) <= len(recs):
+        err("00090", f"rec {verb} '{text}': no such number -- `{SCRIPT_NAME} rec` shows them ({len(recs)} recording(s))")
+    return int(text)
+
+
+def program(s: Settings, recs: Sequence[Programmed], n: int, words: Sequence[str]) -> int:
+    """WORDS as a new recording, or (N not 0) in the place of recording N: the
+    line is checked and searched once, then written (#50)."""
+    rec = parse_record(s, words, f"rec set {n}" if n else "rec add")
+    line = rec.line()
+    for k, r in enumerate(recs, 1):
+        if r.line() == line:
+            OUT.msg(f" >>> already programmed, {k}: {line}")
+            return 0
+    found = found_now(s, rec, rec.words)
+    if found is None:
+        OUT.warn(f"the search gave no answer within SEARCH_TIMEOUT={s.search_timeout}s -- recorded anyway")
+    elif found[0] != 0:
+        err("00092", f"the search failed [rc {found[0]}] -- nothing recorded: {rec.search}")
+    elif found[1]:
+        OUT.msg(f" >>> found {len(found[1])} now:")
+        for name in found[1]:
+            OUT.msg(f"    > {name}")
+    else:
+        OUT.msg(" >>> nothing found yet")
+    was = edit_recordings(s, recs[n - 1].row if n else 0, line)
+    OUT.msg(f" >>> recorded {n or len(recs) + 1}: {line}  [{s.recordings_file}]")
+    if n:
+        OUT.msg(f"    > was: {was}")
     return 0
 
 
@@ -2253,7 +2322,7 @@ def cmd_state(argv: Sequence[str], config: Optional[str]) -> int:
     old = sum(1 for r in recs if r.outdated(s, today))
     OUT.result(f" >>> config: {' + '.join(str(p) for p in s.files) or 'none (the built-in defaults)'}")
     OUT.result(f" >>> recordings: {len(recs)} in {s.recordings_file} ({len(recs) - one_off} recurring, {one_off} one-off)"
-               + (f", {old} outdated" if old else "") + f" -- '{SCRIPT_NAME} list'")
+               + (f", {old} outdated" if old else "") + f" -- '{SCRIPT_NAME} rec'")
     p = plist_path(s)
     how = f"through {s.fda_launcher}" if s.fda_launcher else "my-otr itself"
     OUT.result(f" >>> nightly: installed, {s.run_at} as {s.run_as or '?'}, {how} [{p}]" if p.exists()
@@ -2327,18 +2396,18 @@ _geteuid: Callable[[], int] = os.geteuid
 def check_install(s: Settings) -> None:
     """What --install refuses, before root is even asked for."""
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", s.run_at):
-        err("00090", f"RUN_AT=\"{s.run_at}\" -- HH:MM")
+        err("00093", f"RUN_AT=\"{s.run_at}\" -- HH:MM")
     if s.run_at.startswith("02:"):
-        err("00091", f"RUN_AT=\"{s.run_at}\": launchd fires a time between 02:00 and 02:59 twice on the night "
+        err("00094", f"RUN_AT=\"{s.run_at}\": launchd fires a time between 02:00 and 02:59 twice on the night "
                      "the clocks go back -- choose one outside it")
     if not s.run_as:
-        err("00092", "RUN_AS is not set -- who does the nightly refresh run as?")
+        err("00095", "RUN_AS is not set -- who does the nightly refresh run as?")
     try:
         pwd.getpwnam(s.run_as)
     except KeyError:
-        err("00093", f"RUN_AS=\"{s.run_as}\": no such user here")
+        err("00096", f"RUN_AS=\"{s.run_as}\": no such user here")
     if s.fda_launcher and not os.access(s.fda_launcher, os.X_OK):
-        err("00094", f"FDA_LAUNCHER \"{s.fda_launcher}\" is not there, or not executable")
+        err("00097", f"FDA_LAUNCHER \"{s.fda_launcher}\" is not there, or not executable")
 
 
 def cmd_install(s: Settings, remove: bool) -> int:
@@ -2346,11 +2415,11 @@ def cmd_install(s: Settings, remove: bool) -> int:
     if not remove:
         check_install(s)
     if _geteuid() != 0:
-        err("00095", f"needs root -- as root: {SCRIPT_NAME} --{'uninstall' if remove else 'install'}")
+        err("00098", f"needs root -- as root: {SCRIPT_NAME} --{'uninstall' if remove else 'install'}")
     target = f"system/{s.launchd_label}"
     if remove:
         if not p.exists():
-            err("00096", f"--uninstall: {p} is not there -- nothing installed")
+            err("00099", f"--uninstall: {p} is not there -- nothing installed")
         subprocess.run(["launchctl", "bootout", target], stdin=subprocess.DEVNULL)
         p.unlink()
         OUT.msg(f" >>> removed {p} (and the job from launchd)")
@@ -2362,7 +2431,7 @@ def cmd_install(s: Settings, remove: bool) -> int:
     try:
         new.write_text(plist_content(s, program), encoding="utf-8")
         if subprocess.run(["plutil", "-lint", "-s", str(new)]).returncode != 0:
-            err("00097", "--install: the plist written does not lint -- nothing installed")
+            err("00100", "--install: the plist written does not lint -- nothing installed")
         os.chmod(new, 0o644)
         with contextlib.suppress(OSError):
             Path(s.launchd_log).parent.mkdir(parents=True, exist_ok=True)
@@ -2372,7 +2441,7 @@ def cmd_install(s: Settings, remove: bool) -> int:
         with contextlib.suppress(OSError):
             new.unlink()
     if subprocess.run(["launchctl", "bootstrap", "system", str(p)]).returncode != 0:
-        err("00098", f"--install: launchctl bootstrap failed for {p}")
+        err("00101", f"--install: launchctl bootstrap failed for {p}")
     how = f"through {s.fda_launcher} (it drops to its own user)" if s.fda_launcher else f"as {s.run_as}"
     OUT.msg(f" >>> installed {p}: `{shlex.join([SCRIPT_NAME, *job_args(s)])}` daily at {s.run_at}, {how}; its output: {s.launchd_log}")
     return 0
@@ -2440,10 +2509,10 @@ def snitch_check(s: Settings) -> Tuple[List[SnitchRule], List[SnitchRule]]:
         r = subprocess.run([s.little_snitch, "list"], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
-        err("00099", f"{s.little_snitch} list: {e}")
+        err("00102", f"{s.little_snitch} list: {e}")
     if r.returncode != 0:
         last = (r.stderr.strip().splitlines() or ["no message"])[-1]
-        err("00100", f"{s.little_snitch} list [{r.returncode}]: {last}")
+        err("00103", f"{s.little_snitch} list [{r.returncode}]: {last}")
     lines = r.stdout.splitlines()
 
     def there(x: SnitchRule) -> bool:
@@ -2473,11 +2542,11 @@ def snitch_install(s: Settings) -> None:
     for x in missing:
         argv = [s.little_snitch, "allow", "go", "any", x.remote, "--port", str(x.port), "--via", x.via, "--owner", s.run_as]
         if subprocess.run(argv, stdin=subprocess.DEVNULL).returncode != 0:
-            err("00101", f"the Little Snitch rule {x.shown(s.run_as)} was not written")
+            err("00104", f"the Little Snitch rule {x.shown(s.run_as)} was not written")
     if missing:
         rules, still = snitch_check(s)
         if still:
-            err("00102", f"written, but {s.little_snitch} list does not show: {still[0].shown(s.run_as)}")
+            err("00105", f"written, but {s.little_snitch} list does not show: {still[0].shown(s.run_as)}")
         OUT.msg(f" >>> Little Snitch: {len(missing)} rule(s) written, {len(rules) - len(missing)} were in place")
     else:
         OUT.msg(snitch_summary(s, rules, missing) + " -- nothing to write")
@@ -2537,14 +2606,20 @@ COMMANDS
   login                           log in to otr.datenkeller.net (get does)
 
 PROGRAMMED RECORDINGS -- RECORDINGS_FILE, one `record` line each
-  record <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
+  rec                             the recordings programmed (not OTR's: search
+                                  finds those), numbered in the file's order; an
+                                  outdated one is marked. `record` is the same
+                                  command, in every form
+  rec add <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
                                   program a recording: FOLDER absolute, or below
                                   LIBRARY_DIR; TITLE and FILTERs as for search
                                   ('>8d' recurring, @DATE or a range one-off);
                                   --max: at most N new ones a refresh. Shows what
                                   the search finds now, then adds the line
-  list                            the recordings programmed (not OTR's: search
-                                  finds those); an outdated one is marked
+  rec set <n> <FOLDER> <TITLE> [<FILTER>..] [--max <N>]
+                                  the same, in the place of recording <n>
+  rec rm <n>                      remove recording <n>: the ones after it move up
+                                  by one. set and rm show the line that was there
   refresh [<TEXT>..] [--since <DATE>] [--dry-run] [--background] [--cpu-budget]
                                   each recording: search, then get the new ones
                                   into its folder -- new: no file anywhere below
@@ -2615,14 +2690,14 @@ CONFIG  KEY="value" lines, read and never run -- the first found of
 EXAMPLES
   {SCRIPT_NAME} search "bares fuer rares" @zdf '>2026-02-28' @15:05
   {SCRIPT_NAME} search "bares fuer rares" | {SCRIPT_NAME} get
-  {SCRIPT_NAME} record '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15 --max 1"""
+  {SCRIPT_NAME} rec add '/Volumes/films/' 'tatort' @ard @2026-11-03 @20:15 --max 1"""
 
 # a spelling no longer taken, and the command that does it now: answered, never run
 GONE: Final = {"download": "dl", "--no-decode": "dl"}
 
 COMMANDS: Final = {"search": "search", "get": "get", "dl": "dl", "decode": "decode",
                    "login": "login", "update-check": "update-check", "help": "help",
-                   "record": "record", "list": "list", "refresh": "refresh", "status": "status"}
+                   "rec": "rec", "record": "rec", "refresh": "refresh", "status": "status"}
 
 
 @dataclass
@@ -2649,7 +2724,7 @@ def parse_cli(argv: Sequence[str]) -> Cli:
                 if a not in COMMANDS:
                     hint = (f" -- you mean `{SCRIPT_NAME} {GONE[a]}`" if a in GONE
                             else f" -- you mean `{SCRIPT_NAME} decode {a}`" if a.lower().endswith((".otrkey", ".otr2")) else "")
-                    err("00103", f"'{a}' is no command{hint} ({SCRIPT_NAME} --help)")
+                    err("00106", f"'{a}' is no command{hint} ({SCRIPT_NAME} --help)")
                 c.command = COMMANDS[a]
             else:
                 c.args.append(a)
@@ -2672,14 +2747,15 @@ def parse_cli(argv: Sequence[str]) -> Cli:
         elif key in ("--log-file", "--config"):
             v = val if eq else next(it, None)
             if not v:
-                err("00104", f"{key} needs a <FILE>")
+                err("00107", f"{key} needs a <FILE>")
             if key == "--config":
                 c.config = v
             else:
                 c.log_file, c.log = v, True
         elif a in ("--dry-run", "--background", "--cpu-budget") or key in ("--max", "--since"):
-            if c.command not in ("refresh", "record") or (key in ("--since", "--cpu-budget") and c.command != "refresh"):
-                err("00105", f"{key} goes with {'record' if key == '--max' else 'refresh'}")
+            owner = "rec" if key == "--max" else "refresh"
+            if c.command != owner:
+                err("00108", f"{key} goes with {owner}")
             c.args.append(a)
             if key in ("--max", "--since") and not eq:
                 c.args.append(next(it, ""))
@@ -2690,7 +2766,7 @@ def parse_cli(argv: Sequence[str]) -> Cli:
         else:
             verb = GONE.get(a, a.lstrip("-"))
             hint = f" -- you mean `{SCRIPT_NAME} {verb}`" if verb in COMMANDS else f" ({SCRIPT_NAME} --help)"
-            err("00106", f"no such option '{a}'{hint}")
+            err("00109", f"no such option '{a}'{hint}")
     return c
 
 
@@ -2714,7 +2790,7 @@ def setup_output(s: Settings, c: Cli, argv: Sequence[str]) -> None:
             logfile.parent.mkdir(parents=True, exist_ok=True)
             OUT.log = logfile.open("a", encoding="utf-8")
         except OSError as e:
-            err("00107", f"cannot write the LOGFILE {logfile}: {e.strerror} (-L runs without one)")
+            err("00110", f"cannot write the LOGFILE {logfile}: {e.strerror} (-L runs without one)")
         OUT.record(f"==== {SCRIPT_NAME} {shlex.join(argv)}   [in {_cwd_label()}]")
 
 
@@ -2727,7 +2803,7 @@ def create_config(target: Optional[str]) -> int:
         with p.open("x", encoding="utf-8") as f:
             f.write(DEFAULT_CONFIG)
     except FileExistsError:
-        err("00108", f"{p} exists -- never written over (compare it with `{SCRIPT_NAME} --create-config`)")
+        err("00111", f"{p} exists -- never written over (compare it with `{SCRIPT_NAME} --create-config`)")
     OUT.msg(f" >>> wrote the default config to {p}")
     return 0
 
@@ -2749,29 +2825,27 @@ def run(argv: Sequence[str]) -> int:
         return cmd_state(argv, c.config)
     if c.command == "update-check":
         if len(c.args) != 1:
-            err("00109", "update-check needs the <ZIP> of OTR's decoder")
+            err("00112", "update-check needs the <ZIP> of OTR's decoder")
         return update_check(Path(c.args[0]))
     s = load_settings(c.config)
     setup_output(s, c, argv)
     force = c.force if c.force is not None else s.force
     if c.command == "search":
         return cmd_search(s, c.args)
-    if c.command == "record":
-        return cmd_record(s, c.args)
+    if c.command == "rec":
+        return cmd_rec(s, c.args)
     if c.command == "refresh":
         return cmd_refresh(s, c.args)
     if c.command in ("install", "uninstall"):
         return cmd_install(s, c.command == "uninstall")
     if c.command == "test-mail":
         return cmd_test_mail(s)
-    if c.command == "list":
-        return cmd_list(s)
     if c.command == "status":
         return cmd_status(s)
     if c.command == "decode":
         return cmd_decode(s, c.args, force)
     if c.args:
-        err("00110", f"'{c.command}' takes no arguments -- it reads stdin: {' '.join(c.args)[:60]}")
+        err("00113", f"'{c.command}' takes no arguments -- it reads stdin: {' '.join(c.args)[:60]}")
     if c.command == "login":
         datenkeller_login(s, force)
         return 0
@@ -2798,7 +2872,7 @@ def main(argv: Sequence[str]) -> int:
                   f"a half-written file is removed; run it again to go on")
         return 130
     except OSError as e:
-        OUT.error(f"ERROR 00111 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
+        OUT.error(f"ERROR 00114 [1]: while {_phase}: {e.strerror or e}" + (f": {e.filename}" if e.filename else ""))
         return 1
     except Exception as e:   # a bug: one line here, the trace in a file
         where = trace_file()
@@ -2806,7 +2880,7 @@ def main(argv: Sequence[str]) -> int:
             where.write_text(f"{version_line()}\nargv: {list(argv)}\n\n{traceback.format_exc()}", encoding="utf-8")
         except OSError:
             where = Path("(not written)")
-        OUT.error(f"ERROR 00112 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
+        OUT.error(f"ERROR 00115 [70]: unexpected {type(e).__name__} while {_phase} -- the trace: {where}")
         return 70
     finally:
         if OUT.log is not None:
@@ -3374,7 +3448,7 @@ def t_create_config(t: T) -> None:
     rc, _, errs = t.run(["--create-config", str(p)])
     t.check(rc == 0 and p.read_text() == DEFAULT_CONFIG, f"... or writes them: {errs}")
     rc, _, errs = t.run([f"--create-config={p}"])
-    t.check(rc == 1 and "ERROR 00108" in errs, "never over an existing file")
+    t.check(rc == 1 and "ERROR 00111" in errs, "never over an existing file")
     (t.dir / "site.conf").write_text(f'LOG_BASE_DIR="{t.dir}/log"\n')
     rc, _, errs = t.run(["--config", str(p), "search", "x"])
     t.check(rc == 1 and "ERROR 00002" in errs and "DATENKELLER_APIKEY" in errs and "WARNING" not in errs,
@@ -3483,7 +3557,7 @@ def t_bug_trace(t: T) -> None:
     t.routes[DK_SITE] = boom
     rc, _, errs = t.run(["--config", str(t.config()), "search", "x"])
     m = re.search(r"the trace: (\S+)", errs)
-    t.check(rc == 70 and "ERROR 00112 [70]: unexpected ZeroDivisionError" in errs and "Traceback" not in errs, errs)
+    t.check(rc == 70 and "ERROR 00115 [70]: unexpected ZeroDivisionError" in errs and "Traceback" not in errs, errs)
     t.check(m is not None and "Traceback" in Path(m.group(1)).read_text(), "the trace is in the file")
     if m:
         Path(m.group(1)).unlink()
@@ -3611,19 +3685,23 @@ def t_record_lines(t: T) -> None:
            "record old/ gamma @ard @2020-01-01   # a comment\n"
            "record \"it's/\" \"rock'n roll\" @zdf\n\n")
     conf = _t_rec_config(t, rec)
-    rc, out, errs = t.run(["--config", str(conf), "list"])
+    rc, out, errs = t.run(["--config", str(conf), "rec"])
     lines = out.splitlines()
-    t.check(rc == 0 and lines[0] == "record 'shows/a/' 'alpha three' @zdf '>1d' --max 2", f"a relative folder: {out}")
-    t.check(lines[1] == f"record '{t.dir}/films/' 'beta' @ard @{soon} @20:15", f"an absolute folder: {lines[1]}")
-    back = [w for w in shlex.split(lines[-1])]
-    t.check(back == ["record", "it's/", "rock'n roll", "@zdf"], f"a ' inside the folder and title: {lines[-1]} -> {back}")
+    wide = len(f"{t.dir}/films/")
+    t.check(rc == 0 and lines[0] == f"1  {'shows/a/':<{wide}}  'alpha three' @zdf '>1d' --max 2", f"a relative folder: {out}")
+    t.check(lines[1] == f"2  {t.dir}/films/  'beta' @ard @{soon} @20:15", f"an absolute folder: {lines[1]}")
+    back = shlex.split(lines[-1])
+    t.check(back == ["4", "it's/", "rock'n roll", "@zdf"], f"a ' inside the folder and title: {lines[-1]} -> {back}")
+    t.check(t.run(["--config", str(conf), "record"]) == (rc, out, errs), "record is the same command as rec")
     t.check(lines[2].endswith("outdated -- please check/remove") and "1 outdated" in errs, f"outdated marked: {out}")
+    rc, _, errs = t.run(["--config", str(conf), "list"])
+    t.check(rc == 1 and "'list' is no command (my-otr --help)" in errs, f"list is no command: {errs}")
     for bad, want in (("show x y\n", "not a `record` line"), ("record shows/ x --max 0\n", "--max '0'"),
-                      ("record shows/\n", "record <FOLDER> <TITLE>"), ("record shows/ x '>2026-13-01'\n", "no such date")):
-        rc, _, errs = t.run(["--config", str(_t_rec_config(t, bad)), "list"])
+                      ("record shows/\n", "needs <FOLDER> <TITLE>"), ("record shows/ x '>2026-13-01'\n", "no such date")):
+        rc, _, errs = t.run(["--config", str(_t_rec_config(t, bad)), "rec"])
         t.check(rc == 1 and want in errs and f"{t.dir}/rec:1" in errs, f"{bad!r}: refused, naming the line: {errs}")
     conf = _t_rec_config(t, "record shows/ x\n", 'LIBRARY_DIR=""\n')
-    rc, _, errs = t.run(["--config", str(conf), "list"])
+    rc, _, errs = t.run(["--config", str(conf), "rec"])
     t.check(rc == 1 and "relative, and LIBRARY_DIR is not set" in errs, f"a relative folder needs LIBRARY_DIR: {errs}")
 
 
@@ -3631,16 +3709,75 @@ def t_record_adds(t: T) -> None:
     calls = _t_child(t)
     conf = _t_rec_config(t, "")
     (t.dir / "rec").unlink()
-    rc, _, errs = t.run(["--config", str(conf), "record", "movies/", "alpha one", "@zdf", ">1d", "--max", "1"])
+    rc, _, errs = t.run(["--config", str(conf), "rec", "add", "movies/", "alpha one", "@zdf", ">1d", "--max", "1"])
     text = (t.dir / "rec").read_text(encoding="utf-8")
     t.check(rc == 0 and text.startswith(RECORDINGS_HEAD) and text.endswith("record 'movies/' 'alpha one' @zdf '>1d' --max 1\n"),
             f"a new file: the explanation, then the line: {text[-120:]} {errs}")
-    t.check("found 1 now" in errs and "alpha_one_0" in errs and "recorded:" in errs, f"what the search finds now: {errs}")
+    t.check("found 1 now" in errs and "alpha_one_0" in errs and "recorded 1:" in errs, f"what the search finds now: {errs}")
     t.check(any(c.startswith("search alpha one @zdf >1d") for c in _t_lines(calls)), f"searched once: {_t_lines(calls)}")
-    rc, _, errs = t.run(["--config", str(conf), "record", "movies/", "alpha one", "@zdf", ">1d", "--max", "1"])
+    rc, _, errs = t.run(["--config", str(conf), "rec", "add", "movies/", "alpha one", "@zdf", ">1d", "--max", "1"])
     t.check(rc == 0 and "already programmed" in errs and text == (t.dir / "rec").read_text(), "never twice")
-    rc, _, errs = t.run(["--config", str(conf), "record", "movies/", "broken", "@zdf"])
+    rc, _, errs = t.run(["--config", str(conf), "record", "add", "movies/", "broken", "@zdf"])
     t.check(rc == 1 and "nothing recorded" in errs and "broken" not in (t.dir / "rec").read_text(), errs)
+
+
+def t_rec_changes(t: T) -> None:
+    """rec set and rec rm change the one line their number names. The case:
+    2026-12-31, 17 recordings, the file edited by hand to change or remove one."""
+    calls = _t_child(t)
+    head = "## mine\r\n\n# record off/ 'not one'\n"
+    one, two = "record a/ 'alpha one' '>8d'\n", "record 'b [x]/' beta @ard '>19h'   # my note\n"
+    # a form feed ends a line for my-otr's numbering, and the last line has no newline
+    three, four = "record c/ 'gamma one'\f\n", "record d/ 'delta one'"
+    conf = _t_rec_config(t, "")
+    rec = t.dir / "real"
+    (t.dir / "rec").unlink()
+    (t.dir / "rec").symlink_to(rec)
+
+    def start() -> None:
+        rec.write_bytes((head + one + two + three + four).encode())
+        rec.chmod(0o640)
+
+    def rec_(*args: str) -> Tuple[int, str, str]:
+        rc, _, errs = t.run(["--config", str(conf), *args])
+        return rc, errs, rec.read_bytes().decode()
+
+    start()
+    rc, errs, text = rec_("rec", "set", "2", "b2/", "beta one", "@zdf", ">20h", "--max", "3")
+    t.check(rc == 0 and text == head + one + "record 'b2/' 'beta one' @zdf '>20h' --max 3\n" + three + four,
+            f"set 2: that line only, every other byte as it was: {text!r} {errs}")
+    t.check("found 1 now" in errs and "recorded 2:" in errs and "    > was: record 'b [x]/' beta @ard '>19h'   # my note" in errs,
+            f"set searches first and shows the line that was there: {errs}")
+    t.check((t.dir / "rec").is_symlink() and stat.S_IMODE(rec.stat().st_mode) == 0o640, "the link and the mode stay")
+    start()
+    rc, errs, text = rec_("record", "set", "3", "c/", "gamma three")
+    t.check(rc == 0 and text == head + one + two + "record 'c/' 'gamma three'\f\n" + four, f"set 3, by record: {text!r} {errs}")
+    rc, errs, text = rec_("rec", "add", "e/", "eps one")
+    t.check(rc == 0 and text.endswith(four + "\nrecord 'e/' 'eps one'\n") and "recorded 5:" in errs,
+            f"add after a last line without a newline: {text!r} {errs}")
+    start()
+    rc, errs, text = rec_("rec", "rm", "2")
+    t.check(rc == 0 and text == head + one + three + four and "removed 2: record 'b [x]/' beta @ard '>19h'   # my note" in errs,
+            f"rm 2: that line only, and shown: {text!r} {errs}")
+    rc, errs, text = rec_("record", "rm", "3")
+    t.check(rc == 0 and text == head + one + three, f"rm 3 is now what was 4: {text!r} {errs}")
+    start()
+    whole = rec.read_bytes().decode()
+    calls.unlink()
+    for args, want in ((["set", "2", "c/", "gamma one"], "already programmed, 3:"),):
+        rc, errs, text = rec_("rec", *args)
+        t.check(rc == 0 and want in errs and text == whole, f"{args}: {errs}")
+    for args, want in ((["rm"], "ERROR 00090"), (["rm", "0"], "ERROR 00090"), (["rm", "5"], "(4 recording(s))"),
+                       (["rm", "-1"], "no such option '-1'"), (["rm", "\u00b2"], "ERROR 00090"), (["set", "alpha", "x/", "y"], "ERROR 00090"),
+                       (["rm", "1", "2"], "ERROR 00091"), (["set", "1"], "rec set 1: needs <FOLDER> <TITLE>"),
+                       (["movies/", "alpha one"], "rec takes add, set or rm, not 'movies/'")):
+        rc, errs, text = rec_("rec", *args)
+        t.check(rc == 1 and want in errs and text == whole, f"{args}: refused, nothing changed: {errs}")
+    t.check(not calls.exists(), "none of them searched")
+    rc, errs, text = rec_("rec", "set", "1", "a/", "broken")
+    t.check(rc == 1 and "ERROR 00092" in errs and text == whole, f"a failed search changes nothing: {errs}")
+    rc, errs, text = rec_("rec", "add", "x/", "eps one", "--dry-run")
+    t.check(rc == 1 and "--dry-run goes with refresh" in errs and text == whole, f"--dry-run is no word of a title: {errs}")
 
 
 def t_refresh(t: T) -> None:
@@ -3730,9 +3867,9 @@ def t_refresh_cpu_budget(t: T) -> None:
         rc, errs = run_(["--config", str(conf), "refresh", "delta", "--cpu-budget"])
         t.check(rc == 0 and not execd and "WARNING" not in errs
                 and any(c.startswith("search delta one") for c in _t_lines(calls)), f'MY_LOAD="": at once, no warning: {errs}')
-        for cmd in (["list"], ["record", "d/", "x"]):
+        for cmd in (["rec"], ["rec", "add", "d/", "x"]):
             rc, _, errs = t.run(["--config", str(conf), *cmd, "--cpu-budget"])
-            t.check(rc == 1 and "ERROR 00105" in errs and "--cpu-budget goes with refresh" in errs, f"{cmd}: {errs}")
+            t.check(rc == 1 and "ERROR 00108" in errs and "--cpu-budget goes with refresh" in errs, f"{cmd}: {errs}")
     finally:
         _execv = os.execv
 
@@ -3743,7 +3880,7 @@ def t_run_after_refresh(t: T) -> None:
     global _child
     _t_child(t)
     for bad in ("&& echo x", "echo x &&", "echo x && && echo y"):
-        rc, _, errs = t.run(["--config", str(_t_rec_config(t, "", f'RUN_AFTER_REFRESH="{bad}"\n')), "list"])
+        rc, _, errs = t.run(["--config", str(_t_rec_config(t, "", f'RUN_AFTER_REFRESH="{bad}"\n')), "rec"])
         t.check(rc == 1 and "ERROR 00014" in errs, f"{bad!r}: refused: {errs}")
     # all here already -> 0 fetched -> skipped
     (t.dir / "lib" / "d").mkdir(parents=True)
@@ -4006,7 +4143,7 @@ def t_state(t: T) -> None:
     conf = _t_rec_config(t, "record a/ 'alpha three' '>1d'\nrecord b/ beta @2020-01-01\n")
     rc, out, _ = t.run(["--config", str(conf)])
     t.check(rc == 0 and out.startswith("usage: my-otr [OPTIONS] <COMMAND> [<ARGS>]"), f"bare: the usage line first: {out}")
-    t.check(f"recordings: 2 in {t.dir}/rec (1 recurring, 1 one-off), 1 outdated" in out, out)
+    t.check(f"recordings: 2 in {t.dir}/rec (1 recurring, 1 one-off), 1 outdated -- 'my-otr rec'" in out, out)
     t.check("nightly: not installed" in out and "last run: none in the log" in out, out)
     log = t.dir / "log"
     log.write_text("2026-10-26 03:26:26 [1] other\n2026-10-26 03:26:27 [1]  >>> refresh: done [16 recording(s), 0 failed]\n")
@@ -4143,7 +4280,7 @@ def t_log_header_survives_cwd_error(t: T) -> None:
     finally:
         os.getcwd = real_getcwd
     logged = log.read_text(encoding="utf-8") if log.exists() else ""
-    t.check(rc == 0 and "[in ? (Interrupted system call)]" in logged and "ERROR 00111" not in errs,
+    t.check(rc == 0 and "[in ? (Interrupted system call)]" in logged and "ERROR 00114" not in errs,
             f"search survives getcwd EINTR: rc={rc} errs={errs} log={logged[:200]}")
 
 
@@ -4169,8 +4306,8 @@ def t_run_list(t: T) -> None:
     t.check(rc == 0 and out == "1..0\n >>> self-test: 0 passed, 0 failed\n", f"an empty FILE runs none and passes: {rc} {out!r}")
     rc, out, _ = t.run(["--run-tests=t_relative_date"])
     t.check(rc == 0 and out.startswith(f"1..1\n{one}"), f"a FILTER after '=' is one too, not the whole suite: {rc} {out[:200]!r}")
-    for argv, code in ((["--titles", str(t.dir / "absent")], "00115"), (["--titles"], "00114"), (["--list", "x"], "00113"),
-                       (["a", "b"], "00116")):
+    for argv, code in ((["--titles", str(t.dir / "absent")], "00118"), (["--titles"], "00117"), (["--list", "x"], "00116"),
+                       (["a", "b"], "00119")):
         rc, out, errs = t.run(["--run-tests", *argv])
         t.check(rc == 1 and out == "" and f"ERROR {code} [1]" in errs, f"--run-tests {argv}: rc {rc}, {out!r} {errs!r}")
     real = RUN_LIST["t_relative_date"]
@@ -4243,7 +4380,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
     t_config_offer_names_only_searched_paths,
     t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
-    t_relative_date, t_record_lines, t_record_adds, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
+    t_relative_date, t_record_lines, t_record_adds, t_rec_changes, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
     t_run_list, t_run_blocks,
 ]
@@ -4258,21 +4395,21 @@ def run_tests(args: Sequence[str]) -> int:
     a change needs."""
     if args[:1] == ["--list"]:
         if len(args) > 1:
-            err("00113", f"--run-tests --list takes no argument, got {len(args) - 1}")
+            err("00116", f"--run-tests --list takes no argument, got {len(args) - 1}")
         sys.stdout.write("".join(f"{title}\t{f.__name__}\n" for title, f in RUN_LIST.items()))
         return 0
     if args[:1] == ["--titles"]:
         if len(args) != 2:
-            err("00114", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
+            err("00117", f"--run-tests --titles takes one FILE of test titles, got {len(args) - 1}")
         try:
             lines = Path(args[1]).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError as e:
-            err("00115", f"--run-tests --titles: '{args[1]}' cannot be read ({e.strerror}) -- name a file of test "
+            err("00118", f"--run-tests --titles: '{args[1]}' cannot be read ({e.strerror}) -- name a file of test "
                          "titles, one a line")
         want = list(dict.fromkeys(x for x in lines if x.strip()))
         return run_chosen([x for x in want if x in RUN_LIST], [x for x in want if x not in RUN_LIST])
     if len(args) > 1:
-        err("00116", f"--run-tests takes at most one FILTER, got {len(args)}")
+        err("00119", f"--run-tests takes at most one FILTER, got {len(args)}")
     return run_chosen([x for x in RUN_LIST if (args[0] if args else "") in x], [])
 
 
