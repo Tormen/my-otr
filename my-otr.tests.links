@@ -14,3 +14,4 @@ tap_result	t_run_list	runs only as my-otr --run-tests
 run_chosen	t_run_blocks	runs only as my-otr --run-tests
 run_blocks	t_run_blocks	runs only as my-otr --run-tests
 end_blocks	t_run_blocks	runs only as my-otr --run-tests
+launcher	t_completion_installed	the __main__ block: a run writes the zsh completion, a second one nothing

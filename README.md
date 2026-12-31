@@ -228,6 +228,9 @@ Usage
       --version                the exact build
       -h, --help               this
 
+      Tab completes commands, options, and a recording's number and folder in zsh:
+      each run keeps ~/.zsh/completions/_my-otr up to date and, once, adds that folder
+      to ~/.zshrc. It asks `my-otr diag complete -- <WORDS..>`.
 
     CONFIG  KEY="value" lines, read and never run -- the first found of
       $MY_OTR_CONFIG, --config <FILE>, $CONFIG_SEARCH_DIR/my-otr.conf,

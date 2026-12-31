@@ -1651,17 +1651,30 @@ def read_recordings(s: Settings) -> List[Programmed]:
     return found
 
 
+def replace_file(path: Path, data: bytes, mode: Optional[int] = None) -> None:
+    """PATH holds DATA, whole or not at all, with MODE (None: the mode it had). A
+    link stays a link: its target is replaced."""
+    f = Path(os.path.realpath(path))
+    if mode is None and f.exists():
+        mode = stat.S_IMODE(f.stat().st_mode)
+    new = f.with_name(f".{f.name}.{os.getpid()}.new")
+    try:
+        new.write_bytes(data)
+        if mode is not None:
+            new.chmod(mode)
+        os.replace(new, f)
+    finally:
+        with contextlib.suppress(OSError):
+            new.unlink()
+
+
 def edit_recordings(s: Settings, row: int, line: str) -> str:
     """RECORDINGS_FILE with LINE in the place of its line ROW ("": that line
     removed; ROW 0: LINE added at the end), every other byte as it was. The line
-    that stood there is returned. A link stays a link: its target is replaced."""
-    f = Path(os.path.realpath(s.recordings_file))
+    that stood there is returned."""
     lines: List[str]
-    mode: Optional[int] = None
     try:
-        with f.open(encoding="utf-8", newline="") as h:
-            lines = h.read().splitlines(keepends=True)
-        mode = stat.S_IMODE(f.stat().st_mode)
+        lines = s.recordings_file.read_bytes().decode("utf-8").splitlines(keepends=True)
     except FileNotFoundError:
         lines = [*RECORDINGS_HEAD.splitlines(keepends=True)]
     was = ""
@@ -1673,16 +1686,7 @@ def edit_recordings(s: Settings, row: int, line: str) -> str:
         if lines and lines[-1].splitlines()[0] == lines[-1]:      # the last line has no newline
             lines[-1] += "\n"
         lines.append(line + "\n")
-    new = f.with_name(f".{f.name}.{os.getpid()}.new")
-    try:
-        with new.open("w", encoding="utf-8", newline="") as h:
-            h.write("".join(lines))
-        if mode is not None:
-            new.chmod(mode)
-        os.replace(new, f)
-    finally:
-        with contextlib.suppress(OSError):
-            new.unlink()
+    replace_file(s.recordings_file, "".join(lines).encode("utf-8"))
     return was
 
 
@@ -2217,13 +2221,16 @@ def cmd_status(s: Settings) -> int:
     return 0
 
 
+REC_VERBS: Final = ("add", "set", "rm")
+
+
 def cmd_rec(s: Settings, args: Sequence[str]) -> int:
     """`rec` shows the programmed recordings, numbered in the file's order;
     `rec add`, `rec set <n>` and `rec rm <n>` change them."""
     if not args:
         return show_recordings(s)
     verb, words = args[0], args[1:]
-    if verb not in ("add", "set", "rm"):
+    if verb not in REC_VERBS:
         err("00089", f"rec takes add, set or rm, not '{verb}' -- `{SCRIPT_NAME} rec` shows the recordings")
     with recordings_lock(s):
         recs = read_recordings(s)
@@ -2676,6 +2683,9 @@ OPTIONS
   --version                the exact build
   -h, --help               this
 
+  Tab completes commands, options, and a recording's number and folder in zsh:
+  each run keeps ~/.zsh/completions/_{SCRIPT_NAME} up to date and, once, adds that folder
+  to ~/.zshrc. It asks `{SCRIPT_NAME} diag complete -- <WORDS..>`.
 
 CONFIG  KEY="value" lines, read and never run -- the first found of
   $MY_OTR_CONFIG, --config <FILE>, $CONFIG_SEARCH_DIR/{SCRIPT_NAME}.conf,
@@ -2808,6 +2818,89 @@ def create_config(target: Optional[str]) -> int:
     return 0
 
 
+ZSH_COMPLETION: Final = f'''\
+#compdef {SCRIPT_NAME}
+# written by {SCRIPT_NAME} itself on every run -- an edit here is overwritten.
+# Every candidate comes from `{SCRIPT_NAME} diag complete`, so the completion and
+# the tool cannot disagree; where it has none, file names are offered.
+_{SCRIPT_NAME}() {{
+  local -a all
+  all=("${{(@f)$({SCRIPT_NAME} diag complete -- "${{(@Q)words[2,CURRENT]}}" 2>/dev/null)}}")
+  all=(${{all:#}})
+  if (( $#all )); then _describe -V {SCRIPT_NAME} all; else _files; fi
+}}
+_{SCRIPT_NAME} "$@"
+'''
+
+
+def install_completion(home: Path) -> None:
+    """On every run, and it never ends one: the zsh completion below HOME, replaced
+    only when it differs -- readable by all, as compinit skips a file that is not,
+    without a word; .zcompdump*, which would hide the new one, goes then. .zshrc
+    gets the folder's fpath line once, before oh-my-zsh, which runs compinit."""
+    target, zshrc = home / ".zsh" / "completions" / f"_{SCRIPT_NAME}", home / ".zshrc"
+    with contextlib.suppress(OSError):
+        if target.is_file() and target.read_bytes() == ZSH_COMPLETION.encode():
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        replace_file(target, ZSH_COMPLETION.encode(), 0o644)
+        for dump in home.glob(".zcompdump*"):
+            dump.unlink()
+        lines = zshrc.read_bytes().splitlines(keepends=True) if zshrc.exists() else []
+        if any(b".zsh/completions" in x for x in lines):
+            return
+        fpath = b"fpath=(~/.zsh/completions $fpath)\n"
+        omz = next((i for i, x in enumerate(lines) if b"oh-my-zsh.sh" in x and not x.lstrip().startswith(b"#")), None)
+        if omz is not None:
+            lines.insert(omz, fpath)
+        else:
+            if lines and not lines[-1].endswith(b"\n"):
+                lines[-1] += b"\n"
+            lines += [fpath, b"autoload -Uz compinit && compinit\n"]
+        replace_file(zshrc, b"".join(lines))
+
+
+# options run() takes before any other word: parse_cli does not know them
+FIRST_ONLY: Final = ("--run-tests", "--version", "--create-config")
+
+
+def help_options(command: Optional[str]) -> List[str]:
+    """The options HELP names: every one of OPTIONS, then those in COMMAND's own lines."""
+    found: List[str] = []
+    for line in HELP.partition("\nOPTIONS\n")[2].partition("\nCONFIG ")[0].splitlines():
+        m = re.match(r"  (-[\w-]+(?:(?:, | / )-[\w-]+)*)", line)
+        found += re.split(r", | / ", m.group(1)) if m else []
+    for line in HELP.splitlines():
+        if command and line.startswith(f"  {command} "):
+            found += re.findall(r"\[(--[\w-]+)", line)
+    return found
+
+
+def complete(words: Sequence[str]) -> List[str]:
+    """What Tab offers, given the words after `my-otr` -- the last one is the one
+    being typed: `<value>`, or `<value>:<description>`, as zsh's _describe takes
+    them. Nothing where a file name or free text goes, or the words are wrong."""
+    before, cur = words[:-1], words[-1] if words else ""
+    found: List[Tuple[str, str]] = []
+    with contextlib.suppress(OtrError, OSError):
+        c = parse_cli(before)
+        if cur.startswith("-"):
+            found = [(o, "") for o in help_options(c.command) if not before or o not in FIRST_ONLY]
+        elif c.command is None:
+            found = [(name, "") for name in COMMANDS]
+        elif c.command == "rec" and not c.args:
+            found = [(verb, "") for verb in REC_VERBS]
+        elif c.command == "rec" and c.args in (["set"], ["rm"]):
+            found = [(str(n), f"{r.folder_text} {r.what()}") for n, r in enumerate(read_recordings(load_settings(c.config)), 1)]
+        elif c.command == "rec" and (c.args == ["add"] or (c.args[0] == "set" and len(c.args) == 2)):
+            found = [(r.folder_text, "") for r in read_recordings(load_settings(c.config))]
+
+    def shown(value: str, what: str) -> str:
+        return re.sub(r"([\\:])", r"\\\1", value) + (f":{what}" if what else "")
+
+    return list(dict.fromkeys(shown(v, what) for v, what in found if v.startswith(cur)))
+
+
 def run(argv: Sequence[str]) -> int:
     first, _, value = (argv[0] if argv else "").partition("=")
     if first == "--run-tests":
@@ -2817,6 +2910,10 @@ def run(argv: Sequence[str]) -> int:
         return 0
     if first == "--create-config":
         return create_config(value or (argv[1] if len(argv) > 1 else None))
+    if [*argv[:3]] == ["diag", "complete", "--"]:
+        for candidate in complete(argv[3:]):
+            OUT.result(candidate)
+        return 0
     c = parse_cli(argv)
     if c.command == "help":
         OUT.result(HELP)
@@ -3485,8 +3582,11 @@ def t_ctrl_c(t: T) -> None:
     """A REAL SIGINT while get waits on stdin: rc 130, one line, no traceback. It
     is sent once -D says get is there, never after a fixed wait: on a loaded
     machine that hit the child still importing, before my-otr ran at all."""
+    (t.dir / ".python.venv").mkdir()                            # a home of its own, with this venv
+    (t.dir / ".python.venv" / SCRIPT_NAME).symlink_to(sys.prefix)
     p = subprocess.Popen([sys.executable, os.path.realpath(__file__), "--config", str(t.config()), "-D", "get"],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         env={**os.environ, "HOME": str(t.dir)})
     assert p.stderr is not None, "stderr is a pipe"
     watchdog = threading.Timer(120, p.kill)      # a child that never gets there fails the test, never hangs it
     watchdog.start()
@@ -3548,6 +3648,90 @@ def t_venv_only_to_decode(t: T) -> None:
         p = subprocess.run([sys.executable, me, *argv], env=env, capture_output=True, text=True, timeout=120)
         t.check(p.returncode == 0 and p.stdout != "" and "setting up" not in p.stderr, f"{argv} without a venv: {p.stderr}")
     t.check(not (t.dir / ".python.venv").exists(), "no venv set up for --help or --version")
+
+
+def t_complete(t: T) -> None:
+    """What Tab offers comes from the tool: its commands, its options, and for rec
+    the numbers and folders of the recordings programmed."""
+    conf = _t_rec_config(t, "record a:b/ 'alpha one' '>8d'\nrecord 'c d/' beta @ard\nrecord a:b/ gamma\n")
+
+    def tab(*words: str) -> List[str]:
+        rc, out, errs = t.run(["diag", "complete", "--", *words])
+        t.check(rc == 0 and errs == "", f"Tab after {words}: rc {rc}: {errs}")
+        return out.splitlines()
+
+    with _t_environ(MY_OTR_CONFIG=str(conf)):
+        t.check(tab("") == [*COMMANDS] and tab("rec") == ["rec", "record"], f"every command: {tab('')}")
+        t.check(tab("rec", "") == tab("-V", "record", "") == ["add", "set", "rm"], f"rec's verbs: {tab('rec', '')}")
+        want = ["1:a:b/ 'alpha one' '>8d'", "2:c d/ 'beta' @ard", "3:a:b/ 'gamma'"]
+        t.check(tab("rec", "rm", "") == tab("record", "set", "") == want, f"the numbers, each with its recording: {tab('rec', 'rm', '')}")
+        t.check(tab("rec", "add", "") == tab("rec", "set", "2", "") == ["a\\:b/", "c d/"], f"each folder once: {tab('rec', 'add', '')}")
+        t.check(tab("rec", "add", "/f") == tab("rec", "rm", "1", "") == tab("decode", "") == tab("--config", "") == tab("nope", "") == [],
+                "a path, a file, a wrong command: nothing, so zsh offers file names")
+        first = tab("-")
+        for a in ("--quiet", "-L", "--no-log", "--log-file", "--uninstall", "--run-tests", "--create-config", "--version", "--help"):
+            t.check(a in first, f"{a} is offered as the first word: {first}")
+        t.check("--titles" not in first and "--max" not in first, f"an option of another one is not: {first}")
+        t.check("--max" in tab("rec", "add", "x/", "y", "-") and "--since" not in tab("rec", "-"), f"rec's option: {tab('rec', '-')}")
+        t.check(tab("refresh", "--")[-4:] == ["--since", "--dry-run", "--background", "--cpu-budget"]
+                and "--version" not in tab("refresh", "--"), f"refresh's options: {tab('refresh', '--')}")
+        for a in first:                                         # none is offered that the tool does not know
+            _, _, errs = t.run([a]) if a not in ("--install", "--uninstall", "--test-mail", *FIRST_ONLY) else (0, "", "")
+            t.check("ERROR 00109" not in errs, f"{a}: {errs}")
+        (t.dir / "rec").write_text("record broken/\n")
+        t.check(tab("rec", "rm", "") == [], "a file it cannot read offers nothing, and says nothing")
+
+
+def t_completion_installed(t: T) -> None:
+    """A run of my-otr as a program writes the zsh completion, which asks my-otr."""
+    target, zshrc, dump = t.dir / ".zsh/completions/_my-otr", t.dir / "real.zshrc", t.dir / ".zcompdump-host-5"
+    before = b"# caf\xe9\n# source $ZSH/oh-my-zsh.sh\nsource $ZSH/oh-my-zsh.sh\nalias x=y"
+    zshrc.write_bytes(before)
+    zshrc.chmod(0o600)
+    (t.dir / ".zshrc").symlink_to(zshrc)
+    dump.touch()
+    me = [sys.executable, os.path.realpath(__file__)]
+    conf = _t_rec_config(t, "record a:b/ 'alpha one' '>8d'\nrecord 'c d/' beta\n")
+    env = {**os.environ, "HOME": str(t.dir), "MY_OTR_CONFIG": str(conf), "PATH": "/usr/bin:/bin"}
+
+    def start(*args: str) -> None:
+        p = subprocess.run([*me, *args], env=env, capture_output=True, text=True, timeout=120)
+        t.check(p.returncode == 0 and p.stderr == "", f"{args}: rc {p.returncode}: {p.stderr}")
+
+    start("--version")
+    t.check(target.read_text() == ZSH_COMPLETION and stat.S_IMODE(target.stat().st_mode) == 0o644, "written, readable by all")
+    t.check(not dump.exists(), "zsh's cache of the old one is gone")
+    fpath = b"fpath=(~/.zsh/completions $fpath)\n"
+    t.check(zshrc.read_bytes() == before.replace(b"\nsource", b"\n" + fpath + b"source"), f"fpath before oh-my-zsh: {zshrc.read_bytes()!r}")
+    t.check((t.dir / ".zshrc").is_symlink() and stat.S_IMODE(zshrc.stat().st_mode) == 0o600, ".zshrc stays a link, with its mode")
+    was = target.stat().st_ino
+    dump.touch()
+    start("--version")
+    t.check(target.stat().st_ino == was and dump.exists() and zshrc.read_bytes().count(fpath) == 1, "a second run changes nothing")
+    target.write_text("old")
+    zshrc.write_bytes(b"alias x=y")
+    install_completion(t.dir)
+    t.check(target.read_text() == ZSH_COMPLETION and zshrc.read_bytes() == b"alias x=y\n" + fpath + b"autoload -Uz compinit && compinit\n",
+            f"an old one is replaced; without oh-my-zsh: {zshrc.read_bytes()!r}")
+    shutil.rmtree(t.dir / ".zsh")
+    (t.dir / ".zsh").write_text("a file, no folder")
+    install_completion(t.dir)                                   # nothing it cannot write ends the run
+    zsh = shutil.which("zsh")
+    if zsh is None:
+        return
+    (t.dir / ".zsh").unlink()
+    (t.dir / "bin").mkdir()
+    (t.dir / "bin" / "my-otr").write_text(f"#!/bin/sh\nexec {shlex.join(me)} \"$@\"\n")
+    (t.dir / "bin" / "my-otr").chmod(0o755)
+    install_completion(t.dir)
+    # zsh's own two functions replaced by ones that print what they were given;
+    # PATH set there, as /etc/zshenv may set another one even with -f
+    asks = (f"path=({shlex.quote(str(t.dir))}/bin $path)\n"
+            "_describe() { print -rl -- \"${(@P)3}\" }; _files() { print files }\n"
+            f"words=(my-otr rec %s ''); CURRENT=$#words; source {shlex.quote(str(target))}\n")
+    for typed, want in (("rm", "1:a:b/ 'alpha one' '>8d'\n2:c d/ 'beta'\n"), ("add", "a\\:b/\nc d/\n"), ("rm 1", "files\n")):
+        p = subprocess.run([zsh, "-f", "-c", asks % typed], env=env, capture_output=True, text=True, timeout=120)
+        t.check(p.stdout == want and p.stderr == "", f"zsh, my-otr rec {typed} <Tab>: {p.stdout!r} {p.stderr!r}")
 
 
 def t_bug_trace(t: T) -> None:
@@ -4379,7 +4563,7 @@ TESTS: Final[List[Callable[[T], None]]] = [
     t_decode_otr2_incomplete, t_decode_otrkey, t_get_decodes_what_is_kept, t_config_read_never_run,
     t_site_conf_gives_the_bases_the_search_and_the_offer, t_site_conf_there_but_unreadable_is_an_error,
     t_config_offer_names_only_searched_paths,
-    t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_bug_trace, t_update_check, t_version,
+    t_create_config, t_output_layers, t_log_header_survives_cwd_error, t_ctrl_c, t_bootstrap, t_venv_only_to_decode, t_complete, t_completion_installed, t_bug_trace, t_update_check, t_version,
     t_relative_date, t_record_lines, t_record_adds, t_rec_changes, t_refresh, t_refresh_cpu_budget, t_run_after_refresh, t_refresh_here, t_refresh_fetched, t_refresh_library, t_refresh_since, t_refresh_timeout, t_refresh_all_failed, t_failure_mail_output,
     t_refresh_outdated, t_refresh_lock, t_refresh_status, t_refresh_background, t_state, t_install, t_install_snitch, t_test_mail,
     t_run_list, t_run_blocks,
@@ -4547,11 +4731,15 @@ def end_blocks(blocks: Sequence["subprocess.Popen[str]"]) -> None:
                 p.wait(timeout=max(0.0, end - time.monotonic()))
 
 
+def runs_tests(argv: Sequence[str]) -> bool:
+    return bool(argv) and argv[0].partition("=")[0] == "--run-tests"
+
+
 def needs_venv(argv: Sequence[str]) -> bool:
     """Only decoding needs cryptography: the venv is set up for `decode`, `get`
     and the tests -- never for --help, a search or a
     download, which then answer at once on a machine without it."""
-    if argv[:1] and argv[0].partition("=")[0] == "--run-tests":
+    if runs_tests(argv):
         return True
     try:
         c = parse_cli(argv)
@@ -4563,5 +4751,7 @@ def needs_venv(argv: Sequence[str]) -> bool:
 if __name__ == "__main__":
     if needs_venv(sys.argv[1:]):
         bootstrap()
+    if not runs_tests(sys.argv[1:]):      # a test run changes nothing outside its folders
+        install_completion(Path.home())
     signal.signal(signal.SIGINT, signal.default_int_handler)
     sys.exit(main(sys.argv[1:]))
